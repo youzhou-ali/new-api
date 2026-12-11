@@ -1,0 +1,108 @@
+name: cube-relay
+
+x-service: &service
+  platform: linux/amd64
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  relay:
+    <<: *service
+    image: ${RELAY_IMAGE:?请设置 RELAY_IMAGE}
+    # 禁用重复的文件日志；stdout/stderr 由 Docker 限量保存，数据库消费日志不受影响。
+    command: ["--log-dir", ""]
+    environment:
+      SQL_DSN: postgresql://newapi:${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}@postgres:5432/newapi?sslmode=disable
+      REDIS_CONN_STRING: redis://:${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}@redis:6379/0
+      TZ: Asia/Shanghai
+      ERROR_LOG_ENABLED: "true"
+      BATCH_UPDATE_ENABLED: "true"
+      NODE_NAME: cube-relay
+      RELAY_RESPONSE_HEADER_TIMEOUT: "240"
+      SESSION_SECRET: ${SESSION_SECRET:?请设置 SESSION_SECRET}
+    volumes:
+      - relay_data:/data
+    networks:
+      cube:
+        aliases: [relay]
+      database:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 150s
+    mem_limit: 512m
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -O - http://localhost:3000/api/status | grep '"success": *true'
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  postgres:
+    <<: *service
+    image: public.ecr.aws/docker/library/postgres:15.17
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_DB: newapi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [database]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    <<: *service
+    image: public.ecr.aws/docker/library/redis:7.4.8-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}", "--maxmemory", "96mb", "--save", "", "--appendonly", "no"]
+    networks: [database]
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -x PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  nginx:
+    <<: *service
+    image: public.ecr.aws/docker/library/nginx:1.28.3-alpine
+    environment:
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
+      NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS$"
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - /docker/nginx/conf.d/certs/letsencrypt:/etc/letsencrypt:ro
+    networks: [cube]
+    depends_on:
+      relay:
+        condition: service_healthy
+    mem_limit: 64m
+
+networks:
+  cube:
+    external: true
+    name: cube-cluster_default
+  database:
+    internal: true
+
+volumes:
+  relay_data:
+  postgres_data:
