@@ -1,4 +1,4 @@
-name: Build AWS release image (GHCR)
+name: Build release image (GHCR)
 
 on:
   workflow_dispatch:
@@ -148,10 +148,12 @@ jobs:
           from pathlib import Path
           release = json.loads((Path(os.environ['RELEASE_DIRECTORY']) / 'release.json').read_text())
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write('### Published AWS release\n\n')
+              output.write('### Published release\n\n')
               for key in ('release_id', 'commit', 'image_ref', 'database_mode'):
                   output.write(f"- {key}: `{release[key]}`\n")
-              output.write('\nDownload the release manifest artifact for stage → prepare → cutover → verify → collect.\n')
+              tag = release['release_id'].lower()
+              output.write(f'- image_tag: `{tag}`\n')
+              output.write(f'\nOn the Mac, run `ops/cube-relay/deploy.sh {tag}` from the newapi repository.\n')
           PY
 
       - name: Upload deployment manifest

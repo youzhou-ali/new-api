@@ -1,0 +1,10 @@
+[Unit]
+Description=中转站 PostgreSQL 备份
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/cube-relay
+ExecStart=/opt/cube-relay/backup.sh
+UMask=0077

@@ -1,0 +1,47 @@
+# 官方镜像从容器 resolv.conf 读取 DNS，变量 proxy_pass 在缓存过期后重新解析 relay。
+resolver ${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
+limit_req_zone $binary_remote_addr zone=relay_login:1m rate=5r/m;
+limit_req_zone $binary_remote_addr zone=relay_verification:1m rate=5r/m;
+
+map $http_upgrade $relay_connection {
+    default upgrade;
+    ''      '';
+}
+
+server {
+    listen 8443 ssl;
+    server_name relay.cubework.me;
+
+    ssl_certificate     /etc/letsencrypt/live/relay.cubework.me/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.cubework.me/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 64m;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $relay_connection;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;
+    limit_req_status 429;
+
+    set $relay_upstream http://relay:3000;
+
+    location ~ ^/api/user/login/?$ {
+        limit_req zone=relay_login burst=5 nodelay;
+        proxy_pass $relay_upstream;
+    }
+
+    location ~ ^/api/verification/?$ {
+        limit_req zone=relay_verification burst=5 nodelay;
+        proxy_pass $relay_upstream;
+    }
+
+    location / {
+        proxy_pass $relay_upstream;
+    }
+}
