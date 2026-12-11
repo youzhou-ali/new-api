@@ -87,9 +87,9 @@ curl -fsS https://relay.cubework.me:8443/api/status > /dev/null && echo ok
 ```bash
 cp -a /mnt/cube/models.json /mnt/cube/models.json.before-relay
 cp -a /etc/cube/deployment.env /etc/cube/deployment.env.before-relay
-grep -q '^PLAYGROUND_RELAY_BASE_URL=' /etc/cube/deployment.env && echo '已有这一行，先核对'
 sed -i 's#https://packapi\.top#http://relay:3000#g' /mnt/cube/models.json
-echo 'PLAYGROUND_RELAY_BASE_URL=http://relay:3000' >> /etc/cube/deployment.env
+sed -i '/^PLAYGROUND_RELAY_BASE_URL=/d' /etc/cube/deployment.env &&
+  echo 'PLAYGROUND_RELAY_BASE_URL=http://relay:3000' >> /etc/cube/deployment.env
 
 grep -c http://relay:3000 /mnt/cube/models.json                       # 16
 stat -c '%u:%g %a %n' /mnt/cube/models.json /etc/cube/deployment.env  # 10001:10001 600、0:0 600

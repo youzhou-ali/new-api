@@ -11,7 +11,7 @@ old_image=$(sed -n 's/^RELAY_IMAGE=//p' .env)
 new_image="${old_image%:*}:$1"
 
 start() {
-    sed -i "s#^RELAY_IMAGE=.*#RELAY_IMAGE=$1#" .env
+    sed -i "s#^RELAY_IMAGE=.*#RELAY_IMAGE=$1#" .env &&
     compose up -d --no-deps --pull never --wait --wait-timeout 180 relay
 }
 

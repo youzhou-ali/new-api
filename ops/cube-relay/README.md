@@ -10,7 +10,7 @@
 
 ## 升级
 
-1. 在 GitHub Actions 运行 `Build AWS release image (GHCR)`。打包后自动转存到阿里云镜像仓库，版本号见运行摘要。
+1. 在 GitHub Actions 运行 `Build release image (GHCR)`。打包后自动转存到阿里云镜像仓库，版本号见运行摘要。
 2. 在主机上执行：
 
 ```bash
