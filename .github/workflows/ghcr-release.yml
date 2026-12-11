@@ -27,8 +27,6 @@ jobs:
     if: github.repository == 'youzhou-ali/new-api'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    outputs:
-      version: ${{ steps.release.outputs.tag }}
     permissions:
       contents: read
       packages: write
@@ -155,7 +153,7 @@ jobs:
                   output.write(f"- {key}: `{release[key]}`\n")
               tag = release['release_id'].lower()
               output.write(f'- image_tag: `{tag}`\n')
-              output.write(f'\nAfter the image is copied to ACR, run `/opt/cube-relay/update.sh {tag}` on the Cube host.\n')
+              output.write(f'\nOn the Mac, run `ops/cube-relay/deploy.sh {tag}` from the newapi repository.\n')
           PY
 
       - name: Upload deployment manifest
@@ -165,10 +163,3 @@ jobs:
           path: ${{ env.RELEASE_DIRECTORY }}/release.json
           if-no-files-found: error
           retention-days: 90
-
-  copy-to-acr:
-    needs: publish
-    uses: ./.github/workflows/cube-relay-image.yml
-    with:
-      version: ${{ needs.publish.outputs.version }}
-    secrets: inherit

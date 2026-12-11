@@ -10,18 +10,19 @@
 
 ## 升级
 
-1. 在 GitHub Actions 运行 `Build release image (GHCR)`。打包后自动转存到阿里云镜像仓库，版本号见运行摘要。
-2. 在主机上执行：
+1. 在 GitHub Actions 运行 `Build release image (GHCR)`，版本号（tag）见运行摘要。
+2. 在 Mac 的 newapi 仓库执行（需已登录的 Workbench CLI 和 `brew install crane`）：
 
 ```bash
-/opt/cube-relay/update.sh <版本>
+export CUBE_ECS_ID='Cube 应用 ECS 实例 ID'
+ops/cube-relay/deploy.sh <版本>
 ```
 
-脚本先备份数据库再换镜像，健康检查不过自动换回旧版本。正在输出的对话最多等 2 分钟，之后中断约 10 秒。
+脚本由 Mac 从 GHCR 下载镜像、上传到主机，校验 SHA-256 后导入并删除临时包；随后在主机备份数据库再换镜像，健康检查不过自动换回旧版本。正在输出的对话最多等 2 分钟，之后中断约 10 秒。
 
 新版本如果改了数据库表，旧程序不一定认得新表，升级前先确认。要连数据库一起退回，就用升级前的备份恢复，升级后的扣费会丢。
 
-主机从 GHCR 拉镜像太慢，所以经阿里云镜像仓库中转。补传某个版本，单独运行 `Copy relay image to ACR`。
+主机不从 GHCR 拉取镜像。`--load-only` 只导入镜像，不升级。不要并行运行部署；若上传中断且遗留 `/opt/cube-relay/.relay-upload/`，确认没有部署在运行后删除该临时目录再重试。升级由主机 systemd 独立执行，连接中断时先按脚本输出的服务名检查状态和日志，不直接重跑。
 
 ## 备份与恢复
 

@@ -13,6 +13,7 @@ services:
   relay:
     <<: *service
     image: ${RELAY_IMAGE:?请设置 RELAY_IMAGE}
+    pull_policy: never
     # 禁用重复的文件日志；stdout/stderr 由 Docker 限量保存，数据库消费日志不受影响。
     command: ["--log-dir", ""]
     environment:

@@ -7,16 +7,23 @@
 - Cube 后端已发布「内网中转地址允许 HTTP」的版本
 - DNS `relay.cubework.me` 指向 Cube 主机，8443 已放行
 - 系统盘已建快照，磁盘使用率低于 60%
-- 当前版本的中转镜像已在阿里云镜像仓库（运行 `Copy relay image to ACR`）
+- Mac 已安装 crane、Workbench CLI 已登录；GHCR 有与 AWS 现网一致的镜像 `20261110t151830290294z-d80aa92bda80`
 
 ## 1. 部署中转（不影响 Cube）
 
-把本目录的文件放到 `/opt/cube-relay`，然后：
+把本目录的文件放到主机 `/opt/cube-relay`。先在 Mac 的 newapi 仓库导入镜像：
+
+```bash
+export CUBE_ECS_ID='Cube 应用 ECS 实例 ID'
+ops/cube-relay/deploy.sh --load-only 20261110t151830290294z-d80aa92bda80
+```
+
+然后在主机执行：
 
 ```bash
 cd /opt/cube-relay && chmod 700 . && chmod +x *.sh
 test -e .env || (umask 077; cat > .env <<EOF
-RELAY_IMAGE=<镜像仓库内网地址>/cube-relay:<版本>
+RELAY_IMAGE=ghcr.io/youzhou-ali/new-api:20261110t151830290294z-d80aa92bda80
 POSTGRES_PASSWORD=$(openssl rand -hex 32)
 REDIS_PASSWORD=$(openssl rand -hex 32)
 SESSION_SECRET=$(openssl rand -hex 32)
@@ -38,7 +45,7 @@ docker exec dazzling_yalow nginx -t && docker exec dazzling_yalow nginx -s reloa
 install -D -m 755 cert-deploy.sh $LE/renewal-hooks/deploy/cube-relay
 
 # 8443 先不开：空库会显示初始化页面，谁都能注册管理员
-docker compose pull
+docker compose pull postgres redis nginx
 docker compose up -d --wait --wait-timeout 180 relay
 ```
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 升级中转：备份数据库，拉新镜像，只换 relay 容器；健康检查不过就换回旧镜像。
+# 升级中转：确认本地镜像、备份数据库，只换 relay 容器；健康检查不过就换回旧镜像。
 set -euo pipefail
 if [[ $# -ne 1 || ! "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
     echo "用法：$0 <版本>" >&2
@@ -8,7 +8,11 @@ fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 old_image=$(sed -n 's/^RELAY_IMAGE=//p' .env)
-new_image="${old_image%:*}:$1"
+new_image="ghcr.io/youzhou-ali/new-api:$1"
+if ! docker image inspect "$new_image" >/dev/null 2>&1; then
+    echo "主机没有 $new_image，请先在 Mac 上运行 deploy.sh --load-only $1" >&2
+    exit 1
+fi
 
 start() {
     sed -i "s#^RELAY_IMAGE=.*#RELAY_IMAGE=$1#" .env &&
@@ -16,7 +20,6 @@ start() {
 }
 
 backup_database
-docker pull "$new_image"
 if start "$new_image"; then
     echo "已升级到 $1"
     exit 0
