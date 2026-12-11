@@ -20,7 +20,7 @@ services:
       REDIS_CONN_STRING: redis://:${REDIS_PASSWORD:?请设置 REDIS_PASSWORD}@redis:6379/0
       TZ: Asia/Shanghai
       ERROR_LOG_ENABLED: "true"
-      BATCH_UPDATE_ENABLED: "true"
+      # 不开 BATCH_UPDATE_ENABLED：它把扣费攒在内存里，退出时不落库，每次重启都会丢账。
       NODE_NAME: cube-relay
       RELAY_RESPONSE_HEADER_TIMEOUT: "240"
       SESSION_SECRET: ${SESSION_SECRET:?请设置 SESSION_SECRET}

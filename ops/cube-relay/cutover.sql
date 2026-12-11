@@ -1,4 +1,4 @@
--- 仅在中转停止时执行；不改变渠道、模型或余额。
+-- 迁移时由 restore.sh --cutover 执行；不改渠道、模型和余额。
 BEGIN;
 INSERT INTO options (key, value)
 VALUES ('ServerAddress', 'https://relay.cubework.me:8443'),

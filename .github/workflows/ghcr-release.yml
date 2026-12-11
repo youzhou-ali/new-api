@@ -27,6 +27,8 @@ jobs:
     if: github.repository == 'youzhou-ali/new-api'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.release.outputs.tag }}
     permissions:
       contents: read
       packages: write
@@ -161,3 +163,10 @@ jobs:
           path: ${{ env.RELEASE_DIRECTORY }}/release.json
           if-no-files-found: error
           retention-days: 90
+
+  copy-to-acr:
+    needs: publish
+    uses: ./.github/workflows/cube-relay-image.yml
+    with:
+      version: ${{ needs.publish.outputs.version }}
+    secrets: inherit

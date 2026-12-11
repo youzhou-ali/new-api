@@ -33,9 +33,5 @@ SELECT COUNT(*) AS key_count, COALESCE(SUM(remain_quota), 0) AS remain_quota FRO
 SELECT COUNT(*) AS log_count FROM logs;
 SELECT COUNT(*) AS grant_count FROM token_quota_grants;
 SQL
-# 核对数据后再按手册单独启用公网入口，失败则保持入口关闭。
-if ! compose up -d --no-deps --wait --wait-timeout 180 relay; then
-    compose stop relay || true
-    echo "恢复后中转健康检查失败，保持公网入口关闭" >&2
-    exit 1
-fi
+# Nginx 依赖 relay 健康，中转起不来时公网入口不会打开。
+compose up -d --wait --wait-timeout 180
