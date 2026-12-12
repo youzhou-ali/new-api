@@ -10,28 +10,58 @@ dump=$(realpath -- "$2")
 [[ -f "$dump" && -s "$dump" ]] || { echo "备份文件不存在或为空" >&2; exit 1; }
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-# 先检查归档目录，失败时不停止中转或删除库。
-compose exec -T postgres pg_restore --list < "$dump" > /dev/null
-compose stop nginx relay
-backup_database
-compose exec -T postgres sh -c '
-    set -eu
-    export PGPASSWORD="$POSTGRES_PASSWORD"
-    dropdb --force --if-exists -U "$POSTGRES_USER" "$POSTGRES_DB"
-    createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
-    pg_restore --exit-on-error --no-owner --no-acl --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"
-' < "$dump"
+# 只有完整恢复和业务校验都通过，才停杭州中转。归档目录可读不能证明数据块完好。
+candidate="relay_check_$$_$RANDOM"
+previous="relay_previous_$$_$RANDOM"
+pg() {
+    compose exec -T postgres sh -c 'export PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD"; exec "$@"' sh "$@"
+}
+pg createdb -T template0 "$candidate"
+trap 'pg dropdb --if-exists "$candidate"' EXIT
+pg pg_restore --exit-on-error --no-owner --no-acl --single-transaction -d "$candidate" < "$dump"
 
 if [[ "${3:-}" == --cutover ]]; then
-    compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < cutover.sql
+    pg psql -X -v ON_ERROR_STOP=1 -d "$candidate" < cutover.sql
 fi
 
-# Redis 为专用缓存；必须清空旧 Key 状态再启动。
-compose exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -e FLUSHALL' | grep -x OK
-compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+pg psql -X -v ON_ERROR_STOP=1 -d "$candidate" <<'SQL'
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM setups)
+       OR NOT EXISTS (SELECT FROM users WHERE role = 100 AND status = 1 AND deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'Missing setup or active administrator';
+    END IF;
+    IF NOT EXISTS (SELECT FROM users WHERE id = 1 AND status = 1 AND deleted_at IS NULL)
+       OR NOT EXISTS (SELECT FROM user_access_tokens WHERE user_id = 1
+                      AND (expires_at <= 0 OR expires_at > EXTRACT(EPOCH FROM now())))
+       OR NOT EXISTS (SELECT FROM tokens WHERE user_id = 1 AND deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'Missing Cube account or tokens';
+    END IF;
+    IF EXISTS (SELECT FROM tokens t WHERE NOT EXISTS (SELECT FROM users u WHERE u.id = t.user_id))
+       OR EXISTS (SELECT FROM token_quota_grants g WHERE NOT EXISTS (
+           SELECT FROM tokens t WHERE t.id = g.token_id AND t.user_id = g.user_id
+       )) THEN
+        RAISE EXCEPTION 'Inconsistent token or quota grant ownership';
+    END IF;
+END $$;
 SELECT COUNT(*) AS key_count, COALESCE(SUM(remain_quota), 0) AS remain_quota FROM tokens;
 SELECT COUNT(*) AS log_count FROM logs;
 SELECT COUNT(*) AS grant_count FROM token_quota_grants;
 SQL
+
+compose stop nginx relay
+backup_database
+# 两次改名在同一事务中完成，任何一步失败均保留原库名和数据。
+pg psql -X -v ON_ERROR_STOP=1 -d postgres -v candidate="$candidate" -v previous="$previous" <<'SQL'
+\getenv live POSTGRES_DB
+BEGIN;
+ALTER DATABASE :"live" RENAME TO :"previous";
+ALTER DATABASE :"candidate" RENAME TO :"live";
+COMMIT;
+SQL
+trap - EXIT
+# Redis 为专用缓存，必须清空旧 Key 状态再启动。
+compose exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -e FLUSHALL' | grep -x OK
 # Nginx 依赖 relay 健康，中转起不来时公网入口不会打开。
 compose up -d --wait --wait-timeout 180
+pg dropdb "$previous"
