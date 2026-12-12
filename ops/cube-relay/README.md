@@ -26,7 +26,7 @@ ops/cube-relay/deploy.sh <版本>
 
 ## 备份与恢复
 
-每天 03:00 自动备份到 `/opt/cube-relay/backups`，留 7 天。
+每天 03:00 自动备份到 `/opt/cube-relay/backups`，留 7 天。恢复时先在临时库校验完整归档、管理账号及账本关联。校验通过后才停本机中转、备份当前库并替换。
 
 ```bash
 cd /opt/cube-relay

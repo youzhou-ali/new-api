@@ -1,12 +1,12 @@
 # 首次部署与迁移
 
-从 AWS 主机整体迁到 Cube 主机，只做一次，停机约 1 小时。以 root 执行，期间不要运行 Cube 的发布流水线。
+将 AWS 中转的 PostgreSQL 快照一次性导入杭州，Cube 直接使用杭州。AWS 继续运行，保留原配置。两边独立记账，快照之后 AWS 上的变化不会进入杭州。
 
 ## 前提
 
-- Cube 后端已发布「内网中转地址允许 HTTP」的版本
+- Cube 发布版本包含新的模型目录和内网管理地址。按 Cube 的 `deploy/flow/README.md` 准备此次目录更新的迁移计划
 - DNS `relay.cubework.me` 指向 Cube 主机，8443 已放行
-- 系统盘已建快照，磁盘使用率低于 60%
+- 系统盘有可用备份，空间足以容纳新镜像、备份和临时库
 - Mac 已安装 crane、Workbench CLI 已登录；GHCR 有与 AWS 现网一致的镜像 `20261110t151830290294z-d80aa92bda80`
 
 ## 1. 部署中转（不影响 Cube）
@@ -46,95 +46,53 @@ install -D -m 755 cert-deploy.sh $LE/renewal-hooks/deploy/cube-relay
 
 # 8443 先不开：空库会显示初始化页面，谁都能注册管理员
 docker compose pull postgres redis nginx
-docker compose up -d --wait --wait-timeout 180 relay
+docker compose up -d --wait --wait-timeout 180 postgres redis
 ```
 
-通过标准：relay、postgres、redis 都是 healthy。
+先确认数据库和缓存健康。此时应用和 8443 不对外提供服务。
 
-## 2. 停服并导出
+## 2. 在线导出和校验
 
-停生产 Cube：
+在 AWS 上使用现有 PostgreSQL 容器在线导出。不停止或重启 AWS 中转，不改 AWS 数据库、Key、渠道或入口。使用仅当前用户可读的临时目录。
 
 ```bash
-BUNDLE=$(python3 -c 'import json; print(json.load(open("/opt/cube/releases/production.json"))["backend"]["bundle"])')
-docker compose -f $BUNDLE/deploy/docker/docker-compose.cluster.yml --env-file /etc/cube/deployment.env stop playground worker
+set -eu
+umask 077
+cd "$(mktemp -d)"
+docker exec postgres sh -c 'exec pg_dump --lock-wait-timeout=5s -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > relay.dump
+docker exec -i postgres pg_restore --exit-on-error --file=/dev/null < relay.dump
+sha256sum relay.dump > relay.dump.sha256
+pwd
 ```
 
-停开发环境的 Cube，然后在 AWS 主机的中转目录：
+将这两个文件通过已验证的 SSH 加密传输至杭州主机的 `/opt/cube-relay/`，权限 0600，勿放到共享 NAS。确认导入成功后清理本次临时传输文件。
+
+在杭州主机执行以下命令。
 
 ```bash
-sleep 10    # AWS 开着批量写入：每 5 秒落库一次，退出时不落
-docker compose stop -t 150 new-api
-docker exec -i postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
-SELECT COUNT(*) AS key_count, COALESCE(SUM(remain_quota), 0) AS remain_quota FROM tokens;
-SELECT COUNT(*) AS log_count FROM logs;
-SELECT COUNT(*) AS grant_count FROM token_quota_grants;
-SQL
-(umask 077; docker exec postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > relay.dump)
-sha256sum relay.dump
-```
-
-通过 SSH 传到 Cube 主机的 `/opt/cube-relay/relay.dump`，不经第三方。AWS 的中转保持停止，避免两边同时扣费。
-
-## 3. 导入
-
-```bash
+set -eu
 cd /opt/cube-relay
-sha256sum relay.dump
+sha256sum --check relay.dump.sha256
 ./restore.sh --confirm relay.dump --cutover
-curl -fsS https://relay.cubework.me:8443/api/status > /dev/null && echo ok
+curl -fsS https://relay.cubework.me:8443/api/status | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["success"] and r["data"]["setup"] and not r["data"]["register_enabled"]'
 ```
 
-`--cutover` 同时把后台地址改成新域名、关闭注册、停用不属于 Cube 的 Key。
+脚本先在临时库完整恢复，检查初始化、管理员、Cube 账户、管理令牌、模型 Key 和充值归属。只有检查通过后才备份并替换杭州库，清除本机 Redis 缓存，启动中转和 Nginx。核对输出的 Key 数、余额、日志及充值统计。以导出时的快照为准，避免和仍在变化的 AWS 实时账本逐条比较。
 
-通过标准：校验和、Key 数、余额合计、日志数、充值记录数与第 2 步一致，8443 能打开。
+`--cutover` 只修改杭州副本的站点地址、注册开关和其他用户的 Key 状态。渠道和模型配置由管理员后续维护。
 
-## 4. 切换生产 Cube
+## 3. Cube 一次切换
 
-```bash
-cp -a /mnt/cube/models.json /mnt/cube/models.json.before-relay
-cp -a /etc/cube/deployment.env /etc/cube/deployment.env.before-relay
-sed -i 's#https://packapi\.top#http://relay:3000#g' /mnt/cube/models.json
-sed -i '/^PLAYGROUND_RELAY_BASE_URL=/d' /etc/cube/deployment.env &&
-  echo 'PLAYGROUND_RELAY_BASE_URL=http://relay:3000' >> /etc/cube/deployment.env
+同一次应用发布内完成配置修改，不保留旧入口或双写逻辑。
 
-grep -c http://relay:3000 /mnt/cube/models.json                       # 16
-stat -c '%u:%g %a %n' /mnt/cube/models.json /etc/cube/deployment.env  # 10001:10001 600、0:0 600
-make -C $BUNDLE docker-up docker-status ENV_FILE=/etc/cube/deployment.env DOCKER_WORKERS=1
-```
+1. 配置 Flow 变量组设 `CFG_PLAYGROUND_RELAY_BASE_URL=http://relay:3000`。在应用 Flow 的维护脚本中同步 `deployment.candidate.env` 里的 `PLAYGROUND_RELAY_BASE_URL`，由 Flow 写入 `/etc/cube/deployment.env`。保留原管理令牌及其他配置。不要并行发布。
+2. 在应用 Flow 的发布锁内，维护脚本先备份 `/mnt/cube/models.json`，只将内置部署 `api_base` 的旧地址前缀改为 `http://relay:3000`。保留 `/v1` 和 `/doubao/api/v3`、自定义配置、文件属主及权限。预检和发布均核对 16 个内置地址。部署新版 Backend 和 Worker，保持一个 Worker。
+3. 开发环境的管理地址和模型目录使用 `https://relay.cubework.me:8443`，已有模型目录需显式更新。8443 仅向授权的管理员和开发环境开放。
 
-再把配置流水线变量组的 `CFG_PLAYGROUND_RELAY_BASE_URL` 设为 `http://relay:3000`，那里若有旧值，下次发布配置会改回去。
+## 4. 核对结果
 
-通过标准：`docker-status` 打印的 readiness 全为 true，Worker 只有一个。
+- 在杭州用原管理员登录，确认已初始化、禁止注册、渠道及历史账本可见。
+- 核对 Cube 管理身份、余额、明细、充值记录及按空间和 Run 的统计。仅检查 Cube readiness 无法确认中转接入成功。
+- 配好渠道后用一次模型调用核对杭州日志和扣费。注册、充值和真实计费测试按授权执行。
 
-## 5. 验收
-
-- 原账号登录后台，渠道、Key、日志都在；开两步验证
-- MiniMax 对话一次，含工具调用，后台能看到日志
-- 积分余额和切换前一致，明细、充值记录、大盘能打开；对话后余额减少
-- 充值一次到账；新手机号注册后能对话
-- 博查搜索、豆包朗读、视频各一次
-- 重启主机一次，Cube 和中转自动恢复
-
-## 6. 切换开发环境
-
-`.env` 的 `PLAYGROUND_RELAY_BASE_URL` 和运行目录 `models.json` 里的 `https://packapi.top` 都改成 `https://relay.cubework.me:8443`，再启动。
-
-## 回退
-
-切换后新产生的扣费、充值和 Key 不会回到 AWS。
-
-```bash
-docker compose -f $BUNDLE/deploy/docker/docker-compose.cluster.yml --env-file /etc/cube/deployment.env stop playground worker
-cd /opt/cube-relay && ./backup.sh && docker compose stop
-cp -a /mnt/cube/models.json.before-relay /mnt/cube/models.json
-cp -a /etc/cube/deployment.env.before-relay /etc/cube/deployment.env
-```
-
-在 AWS 主机 `docker compose start new-api`，确认正常后：
-
-```bash
-make -C $BUNDLE docker-up docker-status ENV_FILE=/etc/cube/deployment.env DOCKER_WORKERS=1
-```
-
-变量组和开发环境也改回。
+导入校验失败时修正备份后重新导入。正式切换后以杭州为准，避免用 AWS 快照覆盖杭州新增的账目和 Key。
