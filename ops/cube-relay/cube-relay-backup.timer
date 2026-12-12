@@ -1,5 +1,5 @@
 [Unit]
-Description=每天备份中转站 PostgreSQL
+Description=每天备份中转站 RDS MySQL
 
 [Timer]
 OnCalendar=*-*-* 03:00:00

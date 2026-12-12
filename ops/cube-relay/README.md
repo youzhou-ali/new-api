@@ -1,48 +1,36 @@
 # Cube 中转站
 
-和 Cube 部署在同一台主机的 `/opt/cube-relay`，Compose 项目 `cube-relay`。后台打包在中转程序里，没有单独的前端。
+中转和 Cube 在同一台 ECS 上。中转目录为 `/opt/cube-relay`，Compose 项目名为 `cube-relay`。管理后台随 New API 镜像发布。
 
-- 后台：`https://relay.cubework.me:8443`
-- 生产 Cube：`http://relay:3000`，走容器网络 `cube-cluster_default`
-- PostgreSQL、Redis 只在自己的内部网络，Cube 的容器连不到
+- 管理员在 [中转后台](https://relay.cubework.me:8443) 维护渠道、模型和计价。开发环境的 OpenAI 兼容地址为 `https://relay.cubework.me:8443/v1`。
+- 生产 Cube 通过 `cube-cluster_default` 直连 `http://relay:3000`。停止 Cube 用 `docker compose stop`，保留共享网络。
+- 本版本将主库和日志都放在 Cube 所用 RDS 实例的独立库 `cube_relay_prod`。Redis 仍只接入中转内部网络。首次从 ECS 上的 PostgreSQL 切换，请执行[一次切换方案](CUTOVER.md)。切换完成前继续使用原目录的维护脚本。
 
-渠道、模型、价格、日志都在后台改，即时生效。首次部署和迁移见 [CUTOVER.md](CUTOVER.md)。
+## 后续升级
 
-## 升级
+在 GitHub Actions 运行 `Build release image (GHCR)`。核对发布版本的数据库要求。中转账号无 DDL 权限，表结构有变化时要先准备并执行对应增量 SQL。首次建表文件不可在已用库上重跑。
 
-1. 在 GitHub Actions 运行 `Build release image (GHCR)`，版本号（tag）见运行摘要。
-2. 在 Mac 的 newapi 仓库执行（需已登录的 Workbench CLI 和 `brew install crane`）：
+在 Mac 上安装 crane 并登录 Workbench CLI，设置 `CUBE_ECS_ID` 后执行以下命令。
 
 ```bash
-export CUBE_ECS_ID='Cube 应用 ECS 实例 ID'
 ops/cube-relay/deploy.sh <版本>
 ```
 
-脚本由 Mac 从 GHCR 下载镜像、上传到主机，校验 SHA-256 后导入并删除临时包；随后在主机备份数据库再换镜像，健康检查不过自动换回旧版本。正在输出的对话最多等 2 分钟，之后中断约 10 秒。
-
-新版本如果改了数据库表，旧程序不一定认得新表，升级前先确认。要连数据库一起退回，就用升级前的备份恢复，升级后的扣费会丢。
-
-主机不从 GHCR 拉取镜像。`--load-only` 只导入镜像，不升级。不要并行运行部署。连接中断时升级会继续，用 `journalctl -u cube-relay-update` 看结果。
+脚本在 Mac 下载镜像，上传 ECS 后校验 SHA-256，再导入并删除临时包。`--load-only` 仅导入。正常升级先做逻辑备份，再更换中转容器。健康检查失败只换回前一版镜像。避免并行部署，连接中断时可用 `journalctl -u cube-relay-update` 查结果。
 
 ## 备份与恢复
 
-每天 03:00 自动备份到 `/opt/cube-relay/backups`，留 7 天。恢复时先在临时库校验完整归档、管理账号及账本关联。校验通过后才停本机中转、备份当前库并替换。
+主机时间每天 03:00 定时执行 `./backup.sh`，在 `backups/` 保留 7 天的 SQL 文件。按需运行的 MySQL 8.0.36 客户端只导出中转库的结构和数据。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。另行核实 RDS 的自动备份和日志保留策略。
 
-```bash
-cd /opt/cube-relay
-./backup.sh                                  # 立即备份
-./restore.sh --confirm backups/<文件>.dump   # 覆盖现有数据库，覆盖前先备份
-```
+恢复时，在隔离的空库中用维护账号执行 `mysql --login-path=<恢复配置> <空库名> < <备份文件>`。核对表、索引、管理员、渠道、绑定、余额、扣费明细与充值流水。先停止写入并备份现状，再按核对结果决定如何恢复中转库。整实例回滚会同时影响 Cube 的两个库，禁止用它覆盖现网。
 
-## 状态与排查
+## 日常排查
 
 ```bash
 cd /opt/cube-relay
 docker compose ps
 docker compose logs --tail=100 relay
-docker compose restart relay
+systemctl list-timers cube-relay-backup.timer
 ```
 
-- 停 Cube 用 `docker compose stop`，不要用 `down`：中转接在它的网络上。
-- 账本在 Docker 卷里，清理磁盘时不要清卷。
-- 证书由主机现有的 certbot 定时续期，续期后自动重载中转的 Nginx。
+检查日志时隐去请求内容和凭据。主机 certbot 自动续期，续期钩子重载中转 Nginx。请保留切换前的 PostgreSQL 卷和受保护的旧目录，清理磁盘时不要清卷。

@@ -1,5 +1,5 @@
 [Unit]
-Description=中转站 PostgreSQL 备份
+Description=中转站 RDS MySQL 备份
 Requires=docker.service
 After=docker.service
 
