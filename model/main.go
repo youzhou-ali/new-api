@@ -184,6 +184,9 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 }
 
 func InitDB() (err error) {
+	if err := checkMigrationConfig(); err != nil {
+		return err
+	}
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
 		common.SetMainDatabaseType(dbType)
@@ -212,6 +215,12 @@ func InitDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
+		if !AutoMigrateEnabled() {
+			if err := checkProvisionedMain(DB); err != nil {
+				return err
+			}
+			return loadLegacyAccessTokenRetireAt()
+		}
 		if !common.IsMasterNode {
 			// Only the master node migrates. A node that cannot read the deadline
 			// keeps rejecting legacy access tokens instead of refusing to start.
@@ -237,6 +246,9 @@ func InitLogDB() (err error) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
+		if !AutoMigrateEnabled() {
+			return checkProvisionedTables(LOG_DB, &AuditLog{})
+		}
 		if common.IsMasterNode {
 			return MigrateAuditLogs()
 		}
@@ -264,6 +276,9 @@ func InitLogDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
+		if !AutoMigrateEnabled() {
+			return checkProvisionedTables(LOG_DB, &Log{}, &AuditLog{})
+		}
 		if !common.IsMasterNode {
 			return nil
 		}
@@ -322,24 +337,8 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 	}
 }
 
-func migrateDB() error {
-	if err := migrateTokenKeyUniqueness(DB); err != nil {
-		return err
-	}
-	if err := migratePrefillGroupUniqueness(DB); err != nil {
-		return err
-	}
-	// Migrate price_amount column from float/double to decimal for existing tables
-	migrateSubscriptionPlanPriceAmount()
-	// Migrate model_limits column from varchar to text for existing tables
-	if err := migrateTokenModelLimitsToText(); err != nil {
-		return err
-	}
-	if err := migrateOptionPrimaryKey(DB); err != nil {
-		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
-	}
-
-	err := DB.AutoMigrate(
+func mainSchemaModels() []any {
+	return []any{
 		&Channel{},
 		&Token{},
 		&TokenQuotaGrant{},
@@ -377,7 +376,27 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
-	)
+	}
+}
+
+func migrateDB() error {
+	if err := migrateTokenKeyUniqueness(DB); err != nil {
+		return err
+	}
+	if err := migratePrefillGroupUniqueness(DB); err != nil {
+		return err
+	}
+	// Migrate price_amount column from float/double to decimal for existing tables
+	migrateSubscriptionPlanPriceAmount()
+	// Migrate model_limits column from varchar to text for existing tables
+	if err := migrateTokenModelLimitsToText(); err != nil {
+		return err
+	}
+	if err := migrateOptionPrimaryKey(DB); err != nil {
+		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
+	}
+
+	err := DB.AutoMigrate(mainSchemaModels()...)
 	if err != nil {
 		return err
 	}

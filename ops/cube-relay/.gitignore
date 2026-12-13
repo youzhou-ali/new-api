@@ -3,3 +3,4 @@ backups/
 .ops.lock
 .env.*
 !.env.example
+pg2mysql-linux-amd64
