@@ -95,6 +95,11 @@ func transferTable(ctx context.Context, src, dst *sql.Tx, name, mode string) (in
 	if err := flush(); err != nil {
 		return 0, err
 	}
+	if name == "tasks" && mode == "copy" {
+		if err := restoreTaskEstimates(ctx, src, dst); err != nil {
+			return 0, err
+		}
+	}
 	// The same transaction sees the converted values before COMMIT.
 	check, err := dst.QueryContext(ctx, "SELECT "+fields+" FROM `"+name+"`")
 	if err != nil {
@@ -121,6 +126,37 @@ func transferTable(ctx context.Context, src, dst *sql.Tx, name, mode string) (in
 		return 0, validationError("missing rows")
 	}
 	return count, nil
+}
+
+// MySQL parses JSON fractions as DOUBLE. Bind the original PostgreSQL text as
+// DECIMAL so the pre-group quota survives the exact row comparison below.
+func restoreTaskEstimates(ctx context.Context, src, dst *sql.Tx) error {
+	rows, err := src.QueryContext(ctx, `
+		SELECT id, estimate::text FROM (
+			SELECT id, private_data #> '{billing_context,tiered_snapshot,estimated_quota_before_group}' AS estimate
+			FROM public.tasks
+		) AS snapshots WHERE json_typeof(estimate) = 'number'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var estimate string
+		if err := rows.Scan(&id, &estimate); err != nil {
+			return err
+		}
+		if !strings.ContainsAny(estimate, ".eE") {
+			continue
+		}
+		_, err := dst.ExecContext(ctx, `UPDATE tasks SET private_data = JSON_REPLACE(
+			private_data, '$.billing_context.tiered_snapshot.estimated_quota_before_group',
+			CAST(? AS DECIMAL(65,30))) WHERE id = ?`, estimate, id)
+		if err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func readRow(rows *sql.Rows, types []*sql.ColumnType) ([]any, [32]byte, int, error) {

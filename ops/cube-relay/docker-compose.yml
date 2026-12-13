@@ -60,6 +60,9 @@ services:
     entrypoint: [mysqldump]
     environment:
       MYSQL_PWD: ${RELAY_MYSQL_PASSWORD:?请设置 RELAY_MYSQL_PASSWORD}
+      MYSQL_HOST: ${RELAY_MYSQL_HOST:?请设置 RDS 内网域名}
+      MYSQL_TCP_PORT: ${RELAY_MYSQL_PORT:-3306}
+      MYSQL_USER: ${RELAY_MYSQL_USER:?请设置 RELAY_MYSQL_USER}
     command:
       - --protocol=TCP
       - --host=${RELAY_MYSQL_HOST:?请设置 RDS 内网域名}

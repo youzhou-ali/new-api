@@ -1,14 +1,14 @@
 # New API 一次切换到 Cube 所用的 RDS MySQL
 
-2026-12-12。方案和代码已准备，线上仍使用 ECS 上的 PostgreSQL 15.17。**库、表和专用账号由负责人创建。确认就绪后再执行第 2 节起的操作。**
+2026-12-13 已完成。主库和日志使用 `cube_relay_prod`，旧 PostgreSQL 15.17 已停机并保留数据卷。以下为首次切换记录，现网不要重新执行。日常操作见[运行手册](README.md)。
 
-只从当前 Cube 中转读取数据。停写一次、复制一次、核对后启动。AWS 继续独立运行，不参与这次切换。没有双写、增量同步或两套在线账本。
+只从当前 Cube 中转读取数据。停写一次、复制一次、核对后启动。AWS 继续独立运行。Cube 只使用 RDS 中的一套账本，无双写或增量同步。
 
-## 1. 现在需要准备的内容
+## 1. 建库与建表
 
 1. 在 Cube 的 RDS MySQL 8.0.36 实例创建独立库 `cube_relay_prod`。推荐使用以下 SQL，或在 RDS 控制台建库后核对字符集。
 2. 用建表账号在新空库执行一次 [schema.sql](pg2mysql/schema.sql)。文件以 `USE cube_relay_prod` 开头，只有选库和 39 条建表语句，含 480 列、主键和索引。表显式采用 InnoDB、`utf8mb4_bin`，区分大小写，时间保留微秒。执行后各表保留为空，不要先启动应用。若执行中断，检查已建表，只补失败和未执行的语句。
-3. 创建独立账号，建议名为 `cube_relay_app`。只授予 `cube_relay_prod.*` 的 `SELECT, INSERT, UPDATE, DELETE`，无需建表、修改结构或访问 Cube 两个库的权限。核实 ECS 经现有 VPC 可连接 RDS 内网地址。不开放数据库公网访问。
+3. 创建独立账号 `cube_relay_app`。应用只需对 `cube_relay_prod.*` 增删改查，无需建表、修改结构或访问 Cube 两个库。生产授权采用 RDS 的 `DMLOnly`，该预设还包含临时表、锁表、查看视图、执行存储过程、事件和触发器等权限。核实 ECS 经现有 VPC 可连接 RDS 内网地址。不开放数据库公网访问。
 
 ```sql
 CREATE DATABASE `cube_relay_prod` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -95,9 +95,17 @@ docker compose up -d --pull never --wait nginx
 
 ## 5. 本地验证记录
 
-2026-12-12，在隔离环境使用 Go 1.26.10、SQLite 3.50.4、PostgreSQL 17.10、MySQL 8.0.36。生产 PostgreSQL 15.17 和真实 RDS 的端到端切换留到建表后。
+2026-12-12，在隔离环境使用 Go 1.26.10、SQLite 3.50.4、PostgreSQL 17.10、MySQL 8.0.36。
 
 - `go test -count=1 ./...` 通过 48 个有测试的包，`go build ./...` 和上面的 Linux amd64 静态构建通过。指定临时数据库的 `TEST_POSTGRES_DSN`、`TEST_MYSQL_DSN` 后，`go test -count=1 ./model ./ops/cube-relay/pg2mysql` 通过。
 - 三种主库均用空库及旧版本数据库验证。旧版基线为 `65c71ca3`（数据库代码与线上 `d80aa92bda80` 一致）。以主节点连续两次调用 `InitDB()`、`InitLogDB()`、`CloseDB()`，覆盖默认升级、`SQL_AUTO_MIGRATE=false`、独立日志库、超过 32 位的余额和已有令牌。
 - 在 MySQL 8.0.36 执行本次建表 SQL，用仅有上述四种权限的账号执行 `pg2mysql check`、`pg2mysql copy`、`pg2mysql verify`。39 张表共 94,014 行合成数据通过。核对 33 个自增字段的下一编号均高于已导入的最大值。用同一账号连续两次初始化主库、权限、登录加密、设置和日志，均成功。接近末尾注入写入故障后全库无持久化写入。结构偏差、重复导入、任务未完成和读回差异均被拦截。
 - 使用与 Compose 一致的 [mysqldump 选项](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html)导出，恢复到独立空库后逐表数据汇总摘要一致。Compose 2.27.1 的 `config --quiet`、维护配置、缺参拦截及脚本 `bash -n` 通过。本机无 Docker 引擎，尚未启动整套容器。
+
+## 6. 生产验收
+
+2026-12-13，从应用 ECS 的 PostgreSQL 15.17 一次切换至 RDS MySQL 8.0.36。应用镜像基于 `f20cbed142dc` 在本机构建并直传，未推送 GHCR。切换前两端分别完成备份，按授权仅保留管理员账号。迁入 RDS 时清除失效 Key，只为有历史引用的记录保留编号。旧站独立运行，关闭自助注册，保留登录和 API。
+
+- 首次复制在任务快照的 JSON 小数校验处回滚。确认所有目标表为空后，改用 DECIMAL 写回原始预估值。重新导入及独立逐行验证均通过，共 39 张表、105,739 行。33 个自增字段检查通过，预留旧用户编号。
+- Cube 的 10 个绑定、余额、用量、分组、充值和 1,357 条窗口内的消费记录汇总摘要一致。已验证内网管理鉴权、授权模型列表、公网登录页、未授权请求拦截与 Cube readiness。此次未提交计费生成任务。
+- 在无网络的临时 MySQL 8.0.36 中恢复新备份，核对 39 张表。用户、密钥、充值、日志、渠道、配置、60 条任务及其中 7 个精确小数与线上逐表摘要一致。已实测系统备份服务并启用每日定时器。

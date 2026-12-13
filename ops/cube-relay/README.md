@@ -4,7 +4,7 @@
 
 - 管理员在 [中转后台](https://relay.cubework.me:8443) 维护渠道、模型和计价。开发环境的 OpenAI 兼容地址为 `https://relay.cubework.me:8443/v1`。
 - 生产 Cube 通过 `cube-cluster_default` 直连 `http://relay:3000`。停止 Cube 用 `docker compose stop`，保留共享网络。
-- 本版本将主库和日志都放在 Cube 所用 RDS 实例的独立库 `cube_relay_prod`。Redis 仍只接入中转内部网络。首次从 ECS 上的 PostgreSQL 切换，请执行[一次切换方案](CUTOVER.md)。切换完成前继续使用原目录的维护脚本。
+- 主库和日志使用 Cube 所用 RDS 实例的独立库 `cube_relay_prod`。Redis 只接入中转内部网络。已完成[一次切换](CUTOVER.md)，旧 PostgreSQL 保持停止。
 
 ## 后续升级
 
@@ -20,7 +20,7 @@ ops/cube-relay/deploy.sh <版本>
 
 ## 备份与恢复
 
-主机时间每天 03:00 定时执行 `./backup.sh`，在 `backups/` 保留 7 天的 SQL 文件。按需运行的 MySQL 8.0.36 客户端只导出中转库的结构和数据。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。另行核实 RDS 的自动备份和日志保留策略。
+主机时间每天 03:00 定时执行 `./backup.sh`，在 `backups/` 保留 7 天的 SQL 文件。按需运行的 MySQL 8.0.36 客户端只导出中转库的结构和数据。恢复时要执行完整文件，包含 mysqldump 结束注释后的事务，用于精确恢复已结算任务中的 JSON 计费小数。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。另行核实 RDS 的自动备份和日志保留策略。
 
 恢复时，在隔离的空库中用维护账号执行 `mysql --login-path=<恢复配置> <空库名> < <备份文件>`。核对表、索引、管理员、渠道、绑定、余额、扣费明细与充值流水。先停止写入并备份现状，再按核对结果决定如何恢复中转库。整实例回滚会同时影响 Cube 的两个库，禁止用它覆盖现网。
 

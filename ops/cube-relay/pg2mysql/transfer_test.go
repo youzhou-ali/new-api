@@ -61,4 +61,18 @@ func TestPostgresCopyAndVerification(t *testing.T) {
 	require.NoError(t, err)
 	_, err = transferTable(ctx, src, dst, name, "verify")
 	require.ErrorContains(t, err, "target row differs")
+
+	_, err = src.Exec(`CREATE TABLE public.tasks (id bigint PRIMARY KEY, private_data json)`)
+	require.NoError(t, err)
+	_, err = src.Exec(`INSERT INTO public.tasks VALUES
+		(1, '{"billing_context":{"tiered_snapshot":{"estimated_quota_before_group":123456.123456789012345678}}}'),
+		(2, '{}'), (3, NULL), (4, '{"billing_context":{"tiered_snapshot":{"estimated_quota_before_group":null}}}')`)
+	require.NoError(t, err)
+	_, err = dst.Exec(`CREATE TEMPORARY TABLE tasks (id bigint PRIMARY KEY, private_data json) ENGINE=InnoDB`)
+	require.NoError(t, err)
+	for _, mode := range []string{"copy", "verify"} {
+		n, err := transferTable(ctx, src, dst, "tasks", mode)
+		require.NoError(t, err)
+		assert.Equal(t, 4, n)
+	}
 }
