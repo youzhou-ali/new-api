@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -27,8 +29,112 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const (
+	codexDefaultOriginator = "codex-tui"
+	codexDefaultUserAgent  = "codex-tui/0.154.0 (Mac OS 15.0; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
+
+	codexTurnStateCacheTTL        = 30 * time.Minute
+	codexTurnStateCacheMaxEntries = 4096
+)
+
+type codexTurnStateKey struct {
+	channelID  int
+	sessionKey string
+}
+
+type codexTurnStateEntry struct {
+	value     string
+	expiresAt time.Time
+}
+
+type codexTurnStateStore struct {
+	mu      sync.Mutex
+	entries map[codexTurnStateKey]codexTurnStateEntry
+	now     func() time.Time
+}
+
+func newCodexTurnStateStore(nowFn func() time.Time) *codexTurnStateStore {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &codexTurnStateStore{
+		entries: make(map[codexTurnStateKey]codexTurnStateEntry),
+		now:     nowFn,
+	}
+}
+
+func (s *codexTurnStateStore) get(channelID int, sessionKey string) string {
+	if s == nil || channelID <= 0 || sessionKey == "" {
+		return ""
+	}
+	now := s.now()
+	key := codexTurnStateKey{channelID: channelID, sessionKey: sessionKey}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return ""
+	}
+	if !entry.expiresAt.After(now) {
+		delete(s.entries, key)
+		return ""
+	}
+	entry.expiresAt = now.Add(codexTurnStateCacheTTL)
+	s.entries[key] = entry
+	return entry.value
+}
+
+func (s *codexTurnStateStore) set(channelID int, sessionKey, value string) {
+	if s == nil || channelID <= 0 || sessionKey == "" || value == "" {
+		return
+	}
+	now := s.now()
+	key := codexTurnStateKey{channelID: channelID, sessionKey: sessionKey}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.entries[key]; !exists && len(s.entries) >= codexTurnStateCacheMaxEntries {
+		var oldestKey codexTurnStateKey
+		var oldestTime time.Time
+		hasOldest := false
+		for k, v := range s.entries {
+			if !v.expiresAt.After(now) {
+				delete(s.entries, k)
+				continue
+			}
+			if !hasOldest || v.expiresAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.expiresAt
+				hasOldest = true
+			}
+		}
+		if len(s.entries) >= codexTurnStateCacheMaxEntries && hasOldest {
+			delete(s.entries, oldestKey)
+		}
+	}
+	s.entries[key] = codexTurnStateEntry{
+		value:     value,
+		expiresAt: now.Add(codexTurnStateCacheTTL),
+	}
+}
+
+func (s *codexTurnStateStore) reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.entries = make(map[codexTurnStateKey]codexTurnStateEntry)
+	s.mu.Unlock()
+}
+
+var defaultCodexTurnStateStore = newCodexTurnStateStore(time.Now)
+
 type Adaptor struct {
-	forcedStream bool
+	forcedStream   bool
+	promptCacheKey string
+	upstreamModel  string
+	serviceTier    string
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
@@ -64,13 +170,16 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	a.forcedStream = false
+	a.promptCacheKey = decodeJSONString(request.PromptCacheKey)
+	a.upstreamModel = strings.TrimSpace(request.Model)
+	a.serviceTier = strings.TrimSpace(request.ServiceTier)
 	isCompact := info != nil && info.RelayMode == relayconstant.RelayModeResponsesCompact
 
 	if info != nil && info.ChannelSetting.SystemPrompt != "" {
 		systemPrompt := info.ChannelSetting.SystemPrompt
 
 		if len(request.Instructions) == 0 {
-			if b, err := common.Marshal(systemPrompt); err == nil {
+			if b, err := marshalJSONStringNoEscape(systemPrompt); err == nil {
 				request.Instructions = b
 			} else {
 				return nil, err
@@ -80,20 +189,20 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			if err := common.Unmarshal(request.Instructions, &existing); err == nil {
 				existing = strings.TrimSpace(existing)
 				if existing == "" {
-					if b, err := common.Marshal(systemPrompt); err == nil {
+					if b, err := marshalJSONStringNoEscape(systemPrompt); err == nil {
 						request.Instructions = b
 					} else {
 						return nil, err
 					}
 				} else {
-					if b, err := common.Marshal(systemPrompt + "\n" + existing); err == nil {
+					if b, err := marshalJSONStringNoEscape(systemPrompt + "\n" + existing); err == nil {
 						request.Instructions = b
 					} else {
 						return nil, err
 					}
 				}
 			} else {
-				if b, err := common.Marshal(systemPrompt); err == nil {
+				if b, err := marshalJSONStringNoEscape(systemPrompt); err == nil {
 					request.Instructions = b
 				} else {
 					return nil, err
@@ -101,8 +210,24 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			}
 		}
 	}
-	// Codex backend requires the `instructions` field to be present.
-	// Keep it consistent with Codex CLI behavior by defaulting to an empty string.
+
+	// For GPT-6.2/6.3 on the Codex backend, non-empty top-level `instructions` is
+	// appended after `input` and excluded from prefix caching. Move non-empty
+	// top-level instructions into a leading `developer` message in `input` for
+	// non-compact, non-continuation requests so the prompt stays cacheable.
+	if !isCompact && strings.TrimSpace(request.PreviousResponseID) == "" {
+		if instr := decodeJSONString(request.Instructions); strings.TrimSpace(instr) != "" {
+			movedInput, err := prependCodexInstructionsToInput(request.Input, instr)
+			if err != nil {
+				return nil, err
+			}
+			request.Input = movedInput
+			request.Instructions = json.RawMessage(`""`)
+		}
+	}
+
+	// Codex backend requires the `instructions` field to be present on legacy
+	// models and accepts an empty string on GPT-6.2/6.3 with full prefix caching.
 	if len(request.Instructions) == 0 {
 		request.Instructions = json.RawMessage(`""`)
 	}
@@ -135,8 +260,105 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return request, nil
 }
 
-// normalizeCodexInput rewrites input[] items for Codex backend compatibility
-// while leaving untouched items (e.g. reasoning, function_call, compaction) unmodified:
+func decodeJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func marshalJSONStringNoEscape(s string) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func buildCodexTextMessageItem(role, text string) (json.RawMessage, error) {
+	encodedText, err := marshalJSONStringNoEscape(text)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(encodedText) + 64)
+	buf.WriteString(`{"type":"message","role":"`)
+	buf.WriteString(role)
+	buf.WriteString(`","content":[{"type":"input_text","text":`)
+	buf.Write(encodedText)
+	buf.WriteString(`}]}`)
+	return json.RawMessage(buf.Bytes()), nil
+}
+
+func joinJSONRawArray(items []json.RawMessage) json.RawMessage {
+	total := 2
+	for _, item := range items {
+		total += len(item) + 1
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, '[')
+	for i, item := range items {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, item...)
+	}
+	buf = append(buf, ']')
+	return json.RawMessage(buf)
+}
+
+// prependCodexInstructionsToInput inserts top-level instructions as a leading
+// developer message (immediately after any leading `additional_tools` items)
+// without re-encoding or HTML-escaping existing input items.
+func prependCodexInstructionsToInput(rawInput json.RawMessage, instr string) (json.RawMessage, error) {
+	devItem, err := buildCodexTextMessageItem("developer", instr)
+	if err != nil {
+		return nil, err
+	}
+
+	trimmed := bytes.TrimSpace(rawInput)
+	if len(trimmed) == 0 {
+		return joinJSONRawArray([]json.RawMessage{devItem}), nil
+	}
+	if trimmed[0] == '"' {
+		userText := decodeJSONString(trimmed)
+		userItem, err := buildCodexTextMessageItem("user", userText)
+		if err != nil {
+			return nil, err
+		}
+		return joinJSONRawArray([]json.RawMessage{devItem, userItem}), nil
+	}
+	if trimmed[0] != '[' {
+		return rawInput, nil
+	}
+
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return rawInput, nil
+	}
+
+	insertAt := 0
+	for insertAt < len(items) && gjson.GetBytes(items[insertAt], "type").String() == "additional_tools" {
+		insertAt++
+	}
+
+	out := make([]json.RawMessage, 0, len(items)+1)
+	out = append(out, items[:insertAt]...)
+	out = append(out, devItem)
+	out = append(out, items[insertAt:]...)
+	return joinJSONRawArray(out), nil
+}
+
+// normalizeCodexInput rewrites input[] items in-place using gjson/sjson so key
+// order and raw text bytes (including `<`, `>`, `&`) remain byte-stable across
+// turns even when clients slide explicit cache breakpoints:
 //   - role:"system" messages are rewritten in-place to role:"developer"
 //   - unsupported explicit cache marker fields (prompt_cache_breakpoint, cache_control) are removed
 func normalizeCodexInput(raw json.RawMessage) (json.RawMessage, error) {
@@ -157,60 +379,38 @@ func normalizeCodexInput(raw json.RawMessage) (json.RawMessage, error) {
 
 	anyChanged := false
 	for i, itemRaw := range items {
-		itemTrimmed := bytes.TrimSpace(itemRaw)
-		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
-			continue
-		}
-
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(itemTrimmed, &obj); err != nil {
+		itemBytes := bytes.TrimSpace(itemRaw)
+		if len(itemBytes) == 0 || itemBytes[0] != '{' {
 			continue
 		}
 
 		changed := false
 
 		// Rewrite role:"system" -> role:"developer" for message items (explicit type:"message" or omitted type).
-		if roleRaw, hasRole := obj["role"]; hasRole {
-			isMessage := true
-			if typeRaw, hasType := obj["type"]; hasType {
-				var itemType string
-				if err := json.Unmarshal(typeRaw, &itemType); err == nil && itemType != "" && itemType != "message" {
-					isMessage = false
+		if roleRes := gjson.GetBytes(itemBytes, "role"); roleRes.Type == gjson.String && roleRes.String() == "system" {
+			typeRes := gjson.GetBytes(itemBytes, "type")
+			if !typeRes.Exists() || typeRes.String() == "" || typeRes.String() == "message" {
+				updated, err := sjson.SetRawBytes(itemBytes, "role", []byte(`"developer"`))
+				if err != nil {
+					return nil, err
 				}
-			}
-			if isMessage {
-				var role string
-				if err := json.Unmarshal(roleRaw, &role); err == nil && role == "system" {
-					obj["role"] = json.RawMessage(`"developer"`)
-					changed = true
-				}
-			}
-		}
-
-		if stripUnsupportedCacheFieldsFromMap(obj) {
-			changed = true
-		}
-		for _, nestedKey := range []string{"content", "output"} {
-			nestedRaw, ok := obj[nestedKey]
-			if !ok {
-				continue
-			}
-			cleaned, nestedChanged, err := stripUnsupportedCacheFields(nestedRaw)
-			if err != nil {
-				return nil, err
-			}
-			if nestedChanged {
-				obj[nestedKey] = cleaned
+				itemBytes = updated
 				changed = true
 			}
 		}
 
+		var stripped bool
+		var err error
+		itemBytes, stripped, err = stripUnsupportedCacheFieldsInPlace(itemBytes)
+		if err != nil {
+			return nil, err
+		}
+		if stripped {
+			changed = true
+		}
+
 		if changed {
-			updated, err := json.Marshal(obj)
-			if err != nil {
-				return nil, err
-			}
-			items[i] = updated
+			items[i] = json.RawMessage(itemBytes)
 			anyChanged = true
 		}
 	}
@@ -218,66 +418,59 @@ func normalizeCodexInput(raw json.RawMessage) (json.RawMessage, error) {
 	if !anyChanged {
 		return raw, nil
 	}
-	return json.Marshal(items)
+	return joinJSONRawArray(items), nil
 }
 
-func stripUnsupportedCacheFieldsFromMap(obj map[string]json.RawMessage) bool {
+var unsupportedCodexCacheKeys = []string{"prompt_cache_breakpoint", "cache_control"}
+
+func stripUnsupportedCacheFieldsInPlace(itemBytes []byte) ([]byte, bool, error) {
 	changed := false
-	for _, key := range []string{"prompt_cache_breakpoint", "cache_control"} {
-		if _, exists := obj[key]; exists {
-			delete(obj, key)
-			changed = true
-		}
-	}
-	return changed
-}
-
-func stripUnsupportedCacheFields(raw json.RawMessage) (json.RawMessage, bool, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return raw, false, nil
-	}
-	switch trimmed[0] {
-	case '{':
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return raw, false, nil
-		}
-		if !stripUnsupportedCacheFieldsFromMap(obj) {
-			return raw, false, nil
-		}
-		updated, err := json.Marshal(obj)
-		if err != nil {
-			return nil, false, err
-		}
-		return updated, true, nil
-	case '[':
-		var blocks []json.RawMessage
-		if err := json.Unmarshal(trimmed, &blocks); err != nil {
-			return raw, false, nil
-		}
-		anyChanged := false
-		for i, blockRaw := range blocks {
-			cleaned, changed, err := stripUnsupportedCacheFields(blockRaw)
+	for _, key := range unsupportedCodexCacheKeys {
+		if gjson.GetBytes(itemBytes, key).Exists() {
+			updated, err := sjson.DeleteBytes(itemBytes, key)
 			if err != nil {
 				return nil, false, err
 			}
-			if changed {
-				blocks[i] = cleaned
-				anyChanged = true
+			itemBytes = updated
+			changed = true
+		}
+	}
+	for _, nestedKey := range []string{"content", "output"} {
+		nested := gjson.GetBytes(itemBytes, nestedKey)
+		if !nested.Exists() {
+			continue
+		}
+		switch {
+		case nested.IsObject():
+			for _, key := range unsupportedCodexCacheKeys {
+				if nested.Get(key).Exists() {
+					updated, err := sjson.DeleteBytes(itemBytes, nestedKey+"."+key)
+					if err != nil {
+						return nil, false, err
+					}
+					itemBytes = updated
+					changed = true
+				}
+			}
+		case nested.IsArray():
+			for idx, elem := range nested.Array() {
+				if !elem.IsObject() {
+					continue
+				}
+				for _, key := range unsupportedCodexCacheKeys {
+					if elem.Get(key).Exists() {
+						updated, err := sjson.DeleteBytes(itemBytes, fmt.Sprintf("%s.%d.%s", nestedKey, idx, key))
+						if err != nil {
+							return nil, false, err
+						}
+						itemBytes = updated
+						changed = true
+					}
+				}
 			}
 		}
-		if !anyChanged {
-			return raw, false, nil
-		}
-		updated, err := json.Marshal(blocks)
-		if err != nil {
-			return nil, false, err
-		}
-		return updated, true, nil
-	default:
-		return raw, false, nil
 	}
+	return itemBytes, changed, nil
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
@@ -285,6 +478,15 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if resp != nil {
+		if chID := channelIDFromInfo(info); chID > 0 {
+			if turnState := strings.TrimSpace(resp.Header.Get("X-Codex-Turn-State")); turnState != "" {
+				if sessionKey := a.resolveSessionKey(c, nil); sessionKey != "" {
+					defaultCodexTurnStateStore.set(chID, sessionKey, turnState)
+				}
+			}
+		}
+	}
 	switch info.RelayMode {
 	case relayconstant.RelayModeAlphaSearch:
 		// Alpha search responses are handled by relay.AlphaSearchHelper.
@@ -353,11 +555,68 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	req.Set("Authorization", "Bearer "+accessToken)
 	req.Set("chatgpt-account-id", accountID)
 
-	if req.Get("OpenAI-Beta") == "" {
-		req.Set("OpenAI-Beta", "responses=experimental")
+	// Current Codex OAuth HTTP no longer negotiates the legacy Responses
+	// experiment header; strip it if present instead of injecting it.
+	stripLegacyResponsesBetaHeader(*req)
+
+	if req.Get("Originator") == "" && !hasRuntimeHeaderOverride(info, "originator") {
+		req.Set("Originator", codexDefaultOriginator)
 	}
-	if req.Get("originator") == "" {
-		req.Set("originator", "codex_cli_rs")
+
+	// Preserve native Codex client User-Agent, but replace non-Codex SDK UAs
+	// (including those copied into RuntimeHeadersOverride by channel-affinity
+	// pass_headers) with the canonical Codex TUI UA expected for sticky routing.
+	clientUA := ""
+	if c != nil && c.Request != nil {
+		clientUA = strings.TrimSpace(c.Request.Header.Get("User-Agent"))
+	}
+	if overrideUA := getRuntimeHeaderOverrideString(info, "user-agent"); overrideUA != "" {
+		clientUA = overrideUA
+	}
+	if isCodexClientUserAgent(clientUA) {
+		if req.Get("User-Agent") == "" {
+			req.Set("User-Agent", clientUA)
+		}
+	} else {
+		req.Set("User-Agent", codexDefaultUserAgent)
+		if info != nil && info.UseRuntimeHeadersOverride && info.RuntimeHeadersOverride != nil {
+			delete(info.RuntimeHeadersOverride, "user-agent")
+		}
+	}
+
+	modelForHint := a.upstreamModel
+	if modelForHint == "" && info != nil && info.ChannelMeta != nil {
+		modelForHint = strings.TrimSpace(info.UpstreamModelName)
+	}
+	if modelForHint != "" && req.Get("X-Codex-Routing-Hint") == "" && !hasRuntimeHeaderOverride(info, "x-codex-routing-hint") {
+		hint := "model=" + modelForHint
+		if a.serviceTier != "" {
+			hint += ";tier=" + a.serviceTier
+		}
+		req.Set("X-Codex-Routing-Hint", hint)
+	}
+
+	if sessionKey := a.resolveSessionKey(c, req); sessionKey != "" {
+		if req.Get("Session-Id") == "" && !hasRuntimeHeaderOverride(info, "session-id") {
+			req.Set("Session-Id", sessionKey)
+		}
+		if !hasRawHeader(*req, "session_id") && !hasRuntimeHeaderOverride(info, "session_id") {
+			(*req)["session_id"] = []string{sessionKey}
+		}
+		if !hasRawHeader(*req, "conversation_id") && !hasRuntimeHeaderOverride(info, "conversation_id") {
+			(*req)["conversation_id"] = []string{sessionKey}
+		}
+		clientTurnState := ""
+		if c != nil && c.Request != nil {
+			clientTurnState = strings.TrimSpace(c.Request.Header.Get("X-Codex-Turn-State"))
+		}
+		if clientTurnState == "" && req.Get("X-Codex-Turn-State") == "" && !hasRuntimeHeaderOverride(info, "x-codex-turn-state") {
+			if chID := channelIDFromInfo(info); chID > 0 {
+				if cachedTurnState := defaultCodexTurnStateStore.get(chID, sessionKey); cachedTurnState != "" {
+					req.Set("X-Codex-Turn-State", cachedTurnState)
+				}
+			}
+		}
 	}
 
 	// chatgpt.com/backend-api/codex/responses is strict about Content-Type.
@@ -371,6 +630,107 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	}
 
 	return nil
+}
+
+func channelIDFromInfo(info *relaycommon.RelayInfo) int {
+	if info == nil || info.ChannelMeta == nil {
+		return 0
+	}
+	return info.ChannelId
+}
+
+func (a *Adaptor) resolveSessionKey(c *gin.Context, req *http.Header) string {
+	if key := strings.TrimSpace(a.promptCacheKey); key != "" {
+		return key
+	}
+	if req != nil {
+		for _, name := range []string{"Session-Id", "Session_id", "session_id", "conversation_id"} {
+			if v := strings.TrimSpace(getHeaderCaseInsensitive(*req, name)); v != "" {
+				return v
+			}
+		}
+	}
+	if c != nil && c.Request != nil {
+		for _, name := range []string{"Session-Id", "Session_id", "session_id", "conversation_id"} {
+			if v := strings.TrimSpace(getHeaderCaseInsensitive(c.Request.Header, name)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func isCodexClientUserAgent(ua string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(ua)), "codex")
+}
+
+func hasRawHeader(h http.Header, target string) bool {
+	for k, vals := range h {
+		if strings.EqualFold(k, target) {
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func getHeaderCaseInsensitive(h http.Header, target string) string {
+	for k, vals := range h {
+		if strings.EqualFold(k, target) {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func hasRuntimeHeaderOverride(info *relaycommon.RelayInfo, lowerKey string) bool {
+	return getRuntimeHeaderOverrideString(info, lowerKey) != ""
+}
+
+func getRuntimeHeaderOverrideString(info *relaycommon.RelayInfo, lowerKey string) string {
+	if info == nil || !info.UseRuntimeHeadersOverride || info.RuntimeHeadersOverride == nil {
+		return ""
+	}
+	if raw, ok := info.RuntimeHeadersOverride[lowerKey]; ok {
+		if s, ok := raw.(string); ok {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func stripLegacyResponsesBetaHeader(h http.Header) {
+	if h == nil {
+		return
+	}
+	var kept []string
+	found := false
+	for k, vals := range h {
+		if !strings.EqualFold(strings.TrimSpace(k), "OpenAI-Beta") {
+			continue
+		}
+		found = true
+		delete(h, k)
+		for _, v := range vals {
+			for _, part := range strings.Split(v, ",") {
+				token := strings.TrimSpace(part)
+				if token == "" || strings.EqualFold(token, "responses=experimental") {
+					continue
+				}
+				kept = append(kept, token)
+			}
+		}
+	}
+	if found && len(kept) > 0 {
+		h.Set("OpenAI-Beta", strings.Join(kept, ", "))
+	}
 }
 
 // codexBufferedResponsesStreamHandler aggregates an upstream Codex SSE stream
@@ -474,10 +834,9 @@ func codexBufferedResponsesStreamHandler(c *gin.Context, info *relaycommon.Relay
 			ordered = append(ordered, doneItems[idx])
 		}
 		ordered = append(ordered, doneItemsFallback...)
-		if outputBytes, err := json.Marshal(ordered); err == nil {
-			if patched, err := sjson.SetRawBytes(finalResponseRaw, "output", outputBytes); err == nil {
-				finalResponseRaw = patched
-			}
+		outputBytes := joinJSONRawArray(ordered)
+		if patched, err := sjson.SetRawBytes(finalResponseRaw, "output", outputBytes); err == nil {
+			finalResponseRaw = patched
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -217,6 +218,10 @@ func TestConvertOpenAIResponsesRequestForcesStreamForNonStreamingClients(t *test
 			require.NoError(t, adaptor.SetupRequestHeader(c, &headers, info))
 			assert.Equal(t, "application/json", headers.Get("Content-Type"))
 			assert.Equal(t, "text/event-stream", headers.Get("Accept"))
+			assert.Empty(t, headers.Get("OpenAI-Beta"))
+			assert.Equal(t, codexDefaultOriginator, headers.Get("Originator"))
+			assert.Equal(t, codexDefaultUserAgent, headers.Get("User-Agent"))
+			assert.Equal(t, "model=gpt-6.3-astra", headers.Get("X-Codex-Routing-Hint"))
 		})
 	}
 }
@@ -425,4 +430,241 @@ func TestDoResponseBuffersForcedSSEFailureReturnsError(t *testing.T) {
 
 	_, apiErr := adaptor.DoResponse(c, resp, info)
 	require.NotNil(t, apiErr)
+}
+
+func TestNormalizeCodexInputPreservesByteStabilityAcrossSlidingBreakpoints(t *testing.T) {
+	adaptor := &Adaptor{}
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeCodex},
+		RelayMode:   relayconstant.RelayModeResponses,
+	}
+
+	// Turn 1 attaches prompt_cache_breakpoint to the user item (with <, >, & and custom key order).
+	turn1Input := `[{"type":"message","role":"system","content":[{"type":"input_text","text":"<sys> & rules"}]},{"role":"user","type":"message","content":[{"type":"input_text","text":"<cmd> a && b","prompt_cache_breakpoint":{"mode":"explicit"}}]}]`
+	// Turn 2 moves the breakpoint away from that user item onto a later item.
+	turn2Input := `[{"type":"message","role":"system","content":[{"type":"input_text","text":"<sys> & rules"}]},{"role":"user","type":"message","content":[{"type":"input_text","text":"<cmd> a && b"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"next","prompt_cache_breakpoint":{"mode":"explicit"}}]}]`
+
+	c1, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{
+		Model:  "gpt-6.3-astra",
+		Input:  json.RawMessage(turn1Input),
+		Stream: lo.ToPtr(true),
+	})
+	require.NoError(t, err)
+	c2, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{
+		Model:  "gpt-6.3-astra",
+		Input:  json.RawMessage(turn2Input),
+		Stream: lo.ToPtr(true),
+	})
+	require.NoError(t, err)
+
+	var items1, items2 []json.RawMessage
+	require.NoError(t, json.Unmarshal(c1.(dto.OpenAIResponsesRequest).Input, &items1))
+	require.NoError(t, json.Unmarshal(c2.(dto.OpenAIResponsesRequest).Input, &items2))
+	require.Len(t, items1, 2)
+	require.Len(t, items2, 3)
+
+	// Both leading items must be byte-for-byte identical across turns (no key reordering, no HTML escaping).
+	assert.Equal(t, string(items1[0]), string(items2[0]))
+	assert.Equal(t, string(items1[1]), string(items2[1]))
+	assert.Contains(t, string(items1[0]), "<sys> & rules")
+	assert.Contains(t, string(items1[1]), "<cmd> a && b")
+	assert.NotContains(t, string(items1[1]), `\u003c`)
+}
+
+func TestConvertOpenAIResponsesRequestMovesNonEmptyInstructionsIntoDeveloperInput(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeCodex},
+		RelayMode:   relayconstant.RelayModeResponses,
+	}
+
+	t.Run("prepends after additional_tools and preserves HTML chars", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		rawInput := `[{"type":"additional_tools","tools":[]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]`
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{
+			Model:        "gpt-6.3-astra",
+			Instructions: json.RawMessage(`"Use <tools> & be concise"`),
+			Input:        json.RawMessage(rawInput),
+			Stream:       lo.ToPtr(true),
+		})
+		require.NoError(t, err)
+
+		req := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, json.RawMessage(`""`), req.Instructions)
+		var items []json.RawMessage
+		require.NoError(t, json.Unmarshal(req.Input, &items))
+		require.Len(t, items, 3)
+		assert.JSONEq(t, `{"type":"additional_tools","tools":[]}`, string(items[0]))
+		assert.Equal(t, `{"type":"message","role":"developer","content":[{"type":"input_text","text":"Use <tools> & be concise"}]}`, string(items[1]))
+		assert.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}`, string(items[2]))
+	})
+
+	t.Run("wraps string input when moving instructions", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{
+			Model:        "gpt-6.3-astra",
+			Instructions: json.RawMessage(`"Be brief"`),
+			Input:        json.RawMessage(`"hello"`),
+			Stream:       lo.ToPtr(true),
+		})
+		require.NoError(t, err)
+
+		req := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, json.RawMessage(`""`), req.Instructions)
+		assert.JSONEq(t, `[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be brief"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]`, string(req.Input))
+	})
+
+	t.Run("keeps top-level instructions for previous_response_id continuation", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{
+			Model:              "gpt-6.3-astra",
+			PreviousResponseID: "resp_prev_1",
+			Instructions:       json.RawMessage(`"Turn scoped note"`),
+			Input:              json.RawMessage(`[{"type":"message","role":"user","content":"continue"}]`),
+			Stream:             lo.ToPtr(true),
+		})
+		require.NoError(t, err)
+
+		req := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, json.RawMessage(`"Turn scoped note"`), req.Instructions)
+		assert.JSONEq(t, `[{"type":"message","role":"user","content":"continue"}]`, string(req.Input))
+	})
+
+	t.Run("keeps top-level instructions for compact endpoint", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		compactInfo := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeCodex},
+			RelayMode:   relayconstant.RelayModeResponsesCompact,
+		}
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(nil, compactInfo, dto.OpenAIResponsesRequest{
+			Model:        "gpt-6.3-astra",
+			Instructions: json.RawMessage(`"Compact rules"`),
+			Input:        json.RawMessage(`[{"type":"message","role":"user","content":"text"}]`),
+		})
+		require.NoError(t, err)
+
+		req := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, json.RawMessage(`"Compact rules"`), req.Instructions)
+	})
+}
+
+func TestSetupRequestHeaderAlignsCodexStickyRoutingAndTurnStateCache(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		defaultCodexTurnStateStore.reset()
+		defaultCodexTurnStateStore.now = time.Now
+	})
+
+	now := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	defaultCodexTurnStateStore.reset()
+	defaultCodexTurnStateStore.now = func() time.Time { return now }
+
+	newInfo := func(channelID int, runtimeOverrides map[string]any) *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId:         channelID,
+				ChannelType:       constant.ChannelTypeCodex,
+				ApiKey:            `{"access_token":"tok_1","account_id":"acc_1"}`,
+				UpstreamModelName: "gpt-6.3-astra",
+			},
+			RelayMode:                 relayconstant.RelayModeResponses,
+			RelayFormat:               types.RelayFormatOpenAIResponses,
+			IsStream:                  false,
+			UseRuntimeHeadersOverride: len(runtimeOverrides) > 0,
+			RuntimeHeadersOverride:    runtimeOverrides,
+		}
+	}
+
+	// Turn 1: non-Codex client sends prompt_cache_key + non-Codex User-Agent (mirrored by pass_headers).
+	adaptor1 := &Adaptor{}
+	info1 := newInfo(31, map[string]any{"user-agent": "OpenAI/Python 1.99.0"})
+	_, err := adaptor1.ConvertOpenAIResponsesRequest(nil, info1, dto.OpenAIResponsesRequest{
+		Model:          "gpt-6.3-astra",
+		ServiceTier:    "priority",
+		PromptCacheKey: json.RawMessage(`"sess-cube-1"`),
+		Input:          json.RawMessage(`[{"type":"message","role":"user","content":"hi"}]`),
+		Stream:         lo.ToPtr(false),
+	})
+	require.NoError(t, err)
+
+	rec1 := httptest.NewRecorder()
+	c1, _ := gin.CreateTestContext(rec1)
+	c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c1.Request.Header.Set("User-Agent", "OpenAI/Python 1.99.0")
+	c1.Request.Header.Set("OpenAI-Beta", "responses=experimental, foo=bar")
+
+	headers1 := make(http.Header)
+	headers1.Set("OpenAI-Beta", "responses=experimental, foo=bar")
+	require.NoError(t, adaptor1.SetupRequestHeader(c1, &headers1, info1))
+	assert.Equal(t, "foo=bar", headers1.Get("OpenAI-Beta"))
+	assert.Equal(t, codexDefaultOriginator, headers1.Get("Originator"))
+	assert.Equal(t, codexDefaultUserAgent, headers1.Get("User-Agent"))
+	_, hasOverrideUA := info1.RuntimeHeadersOverride["user-agent"]
+	assert.False(t, hasOverrideUA, "non-Codex runtime override User-Agent should be cleared")
+	assert.Equal(t, "model=gpt-6.3-astra;tier=priority", headers1.Get("X-Codex-Routing-Hint"))
+	assert.Equal(t, "sess-cube-1", headers1.Get("Session-Id"))
+	assert.Equal(t, []string{"sess-cube-1"}, headers1["session_id"])
+	assert.Equal(t, []string{"sess-cube-1"}, headers1["conversation_id"])
+	assert.Empty(t, headers1.Get("X-Codex-Turn-State"))
+
+	// Upstream returns X-Codex-Turn-State; DoResponse caches it under (channel 31, sess-cube-1).
+	sse1 := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n"
+	resp1 := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":       []string{"text/event-stream"},
+			"X-Codex-Turn-State": []string{"turn_state_blob_ch31"},
+		},
+		Body: io.NopCloser(strings.NewReader(sse1)),
+	}
+	_, apiErr := adaptor1.DoResponse(c1, resp1, info1)
+	require.Nil(t, apiErr)
+
+	// Turn 2 on same channel 31 automatically replays cached X-Codex-Turn-State.
+	adaptor2 := &Adaptor{}
+	info2 := newInfo(31, nil)
+	_, err = adaptor2.ConvertOpenAIResponsesRequest(nil, info2, dto.OpenAIResponsesRequest{
+		Model:          "gpt-6.3-astra",
+		PromptCacheKey: json.RawMessage(`"sess-cube-1"`),
+		Input:          json.RawMessage(`[{"type":"message","role":"user","content":"turn 2"}]`),
+		Stream:         lo.ToPtr(true),
+	})
+	require.NoError(t, err)
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	headers2 := make(http.Header)
+	require.NoError(t, adaptor2.SetupRequestHeader(c2, &headers2, info2))
+	assert.Equal(t, "turn_state_blob_ch31", headers2.Get("X-Codex-Turn-State"))
+
+	// Same session on a DIFFERENT channel 32 must not receive channel 31's turn-state.
+	adaptorOtherCh := &Adaptor{}
+	infoOtherCh := newInfo(32, nil)
+	_, err = adaptorOtherCh.ConvertOpenAIResponsesRequest(nil, infoOtherCh, dto.OpenAIResponsesRequest{
+		Model:          "gpt-6.3-astra",
+		PromptCacheKey: json.RawMessage(`"sess-cube-1"`),
+		Input:          json.RawMessage(`[{"type":"message","role":"user","content":"turn 2"}]`),
+		Stream:         lo.ToPtr(true),
+	})
+	require.NoError(t, err)
+	headersOtherCh := make(http.Header)
+	require.NoError(t, adaptorOtherCh.SetupRequestHeader(c2, &headersOtherCh, infoOtherCh))
+	assert.Empty(t, headersOtherCh.Get("X-Codex-Turn-State"))
+
+	// Native Codex CLI User-Agent is preserved untouched.
+	adaptorCLI := &Adaptor{}
+	infoCLI := newInfo(31, map[string]any{"user-agent": "codex_cli_rs/0.177.3"})
+	cCLI, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cCLI.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	cCLI.Request.Header.Set("User-Agent", "codex_cli_rs/0.177.3")
+	headersCLI := make(http.Header)
+	require.NoError(t, adaptorCLI.SetupRequestHeader(cCLI, &headersCLI, infoCLI))
+	assert.Equal(t, "codex_cli_rs/0.177.3", headersCLI.Get("User-Agent"))
+	assert.Equal(t, "codex_cli_rs/0.177.3", infoCLI.RuntimeHeadersOverride["user-agent"])
+
+	// Expired turn-state is evicted and no longer replayed.
+	now = now.Add(codexTurnStateCacheTTL + time.Minute)
+	headersExpired := make(http.Header)
+	require.NoError(t, adaptor2.SetupRequestHeader(c2, &headersExpired, info2))
+	assert.Empty(t, headersExpired.Get("X-Codex-Turn-State"))
 }
