@@ -32,7 +32,7 @@ func serveRevalidatedJSON(c *gin.Context, content string) {
 		Data:    content,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		common.ApiFailure(c, http.StatusInternalServerError, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})

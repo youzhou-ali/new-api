@@ -1390,6 +1390,22 @@ func TestRetrieveTaskPluginResponseNotFound(t *testing.T) {
 	}
 }
 
+func TestTaskProtocolPreservesAttributionWithoutHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err          *dto.TaskError
+		source, code string
+	}{
+		{&dto.TaskError{Code: "do_request_failed"}, "unknown", "do_request_failed"},
+		{&dto.TaskError{Code: "fail_to_fetch_task", UpstreamResponse: true, StatusCode: 302}, "upstream", "upstream_error"},
+	} {
+		c, w := newPluginProtocolTestContext(false, false)
+		respondPluginProtocolSubmissionError(c, tc.err)
+		assert.Equal(t, 500, w.Code)
+		assert.Equal(t, tc.source, w.Header().Get(common.RelayErrorSourceHeader))
+		assert.Equal(t, tc.code, w.Header().Get(common.RelayErrorCodeHeader))
+	}
+}
+
 func TestRespondPluginProtocolSubmissionErrorPassesValidationMessage(t *testing.T) {
 	pinned := compilePluginProtocolTestEndpoint(t, "protocol-validation-detail", `
 		export const protocols = {openai_responses: {
@@ -1765,8 +1781,29 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 			assert.Equal(t, tc.wantCode, errorBody["code"])
 			assert.Contains(t, errorBody["message"], tc.wantMessage)
 			assert.NotContains(t, errorBody["message"], "private.example.com")
+			if tc.terminal == model.TaskStatusFailure {
+				assert.Equal(t, "unknown", recorder.Header().Get(common.RelayErrorSourceHeader))
+				assert.Equal(t, "task_failed", recorder.Header().Get(common.RelayErrorCodeHeader))
+			}
 		})
 	}
+}
+
+func TestImageRenderingErrorAfterSuccessfulSubmission(t *testing.T) {
+	pinned := imageProtocolTestEndpoint(t)
+	c, w := newImageProtocolTestContext("")
+	deps := pluginProtocolTestDeps()
+	deps.submit = func(_ *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
+		outcome := imageProtocolTestOutcome(info, model.TaskStatusSuccess)
+		// The renderer expects an array of URLs, so its map() will fail.
+		outcome.Task.SetData(map[string]any{"images": "malformed"})
+		return outcome, nil
+	}
+	serveTaskPluginImageProtocol(c, pinned, deps)
+	require.Equal(t, 500, w.Code, w.Body.String())
+	assert.Equal(t, "unknown", w.Header().Get(common.RelayErrorSourceHeader))
+	assert.Equal(t, "task_protocol_error", w.Header().Get(common.RelayErrorCodeHeader))
+	assert.NotContains(t, w.Body.String(), "malformed")
 }
 
 // Submission failures use the OpenAI error envelope and surface a DashScope
@@ -1776,7 +1813,7 @@ func TestServeTaskPluginImageProtocolSubmissionErrorUsesOpenAIEnvelope(t *testin
 	c, recorder := newImageProtocolTestContext("")
 	deps := pluginProtocolTestDeps()
 	deps.submit = func(*gin.Context, *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
-		return nil, service.TaskErrorWrapper(errors.New(`{"code":"InvalidParameter","message":"n must be 1","request_id":"r"}`), "fail_to_fetch_task", http.StatusBadRequest)
+		return nil, service.UpstreamTaskError([]byte(`{"code":"InvalidParameter","message":"n must be 1","request_id":"r"}`), http.StatusBadRequest)
 	}
 	serveTaskPluginImageProtocol(c, pinned, deps)
 	require.Equal(t, http.StatusBadRequest, recorder.Code)

@@ -282,6 +282,12 @@ func TestUnifiedSearchEmptyAndMalformedResponses(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.NotContains(t, apiErr.Error(), "upstream-secret")
 			assert.NotContains(t, apiErr.Error(), "downstream-secret")
+			switch tc.name {
+			case "baidu logical error", "logical bocha error", "HTTP error secret is hidden":
+				assert.Equal(t, "upstream", service.DescribeRelayError(apiErr).Source)
+			case "malformed JSON", "wrong success shape":
+				assert.Equal(t, "unknown", service.DescribeRelayError(apiErr).Source)
+			}
 			expected := tc.status
 			if expected == 200 {
 				expected = 502

@@ -168,17 +168,17 @@ func TestWebConsoleMessageResponse(t *testing.T) {
 		{
 			name: "params",
 			err:  common.NewMessage("Channel {{name}} (#{{id}}) does not exist", map[string]any{"name": "{{id}}", "id": 7}),
-			want: `{"success":false,"message":"Channel {{id}} (#7) does not exist","message_key":"Channel {{name}} (#{{id}}) does not exist","message_params":{"id":7,"name":"{{id}}"}}`,
+			want: `{"success":false,"code":"operation_failed","message":"Channel {{id}} (#7) does not exist","message_key":"Channel {{name}} (#{{id}}) does not exist","message_params":{"id":7,"name":"{{id}}"}}`,
 		},
 		{
 			name: "no params",
 			err:  common.NewMessage("Invalid parameters"),
-			want: `{"success":false,"message":"Invalid parameters","message_key":"Invalid parameters"}`,
+			want: `{"success":false,"code":"operation_failed","message":"Invalid parameters","message_key":"Invalid parameters"}`,
 		},
 		{
 			name: "plain error",
 			err:  errors.New("record not found"),
-			want: `{"success":false,"message":"record not found"}`,
+			want: `{"success":false,"code":"operation_failed","message":"record not found"}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

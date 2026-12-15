@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"github.com/QuantumNous/new-api/common"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/model"
@@ -16,11 +17,11 @@ func UpdateRequestPolicy(c *gin.Context) {
 		Options map[string]string `json:"options"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
 	if err := model.UpdateRequestPolicyOptions(request.Options); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
 	GetRequestPolicy(c)

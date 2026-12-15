@@ -27,7 +27,7 @@ func requirePaymentCompliance(c *gin.Context) bool {
 
 func ConfirmPaymentCompliance(c *gin.Context) {
 	if c.GetBool("use_access_token") {
-		c.JSON(http.StatusForbidden, gin.H{
+		common.ApiFailure(c, http.StatusForbidden, gin.H{
 			"success": false,
 			"message": "This operation requires dashboard session authentication. API access token is not allowed.",
 		})

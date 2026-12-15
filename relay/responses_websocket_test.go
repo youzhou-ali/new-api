@@ -472,6 +472,8 @@ func TestBuildResponsesWSErrorPayloadIncludesStatus(t *testing.T) {
 	if err := common.Unmarshal(payload, &data); err != nil {
 		t.Fatalf("unmarshal result: %v", err)
 	}
+	assert.Contains(t, string(payload), `"relay_source":"relay"`)
+	assert.Contains(t, string(payload), `"relay_code":"invalid_request"`)
 	if data.Type != "error" || data.Status != http.StatusBadRequest || data.EventID != "evt_err" {
 		t.Fatalf("unexpected error event: %s", payload)
 	}

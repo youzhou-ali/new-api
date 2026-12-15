@@ -6,6 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"net/http"
 )
 
 func GetSubscription(c *gin.Context) {
@@ -31,6 +32,7 @@ func GetSubscription(c *gin.Context) {
 	if err != nil {
 		openAIError := types.OpenAIError{
 			Message: err.Error(),
+			Code:    common.MarkLocalError(c, http.StatusOK, "query_data_error"),
 			Type:    "upstream_error",
 		}
 		c.JSON(200, gin.H{
@@ -83,6 +85,7 @@ func GetUsage(c *gin.Context) {
 	if err != nil {
 		openAIError := types.OpenAIError{
 			Message: err.Error(),
+			Code:    common.MarkLocalError(c, http.StatusOK, "query_data_error"),
 			Type:    "new_api_error",
 		}
 		c.JSON(200, gin.H{

@@ -117,7 +117,7 @@ func GetOptions(c *gin.Context) {
 	} {
 		encoded, err := common.Marshal(values)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+			common.ApiFailure(c, http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
 			return
 		}
 		options = append(options, &model.Option{Key: key, Value: string(encoded)})
@@ -255,7 +255,7 @@ func UpdateOption(c *gin.Context) {
 		}
 	case "TelegramOAuthEnabled":
 		if option.Value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
-			c.JSON(http.StatusOK, gin.H{
+			common.ApiFailure(c, http.StatusOK, gin.H{
 				"success": false,
 				"code":    "TELEGRAM_OAUTH_NOT_CONFIGURED",
 				"message": "Telegram OAuth is not configured or enabled. Please contact your administrator.",

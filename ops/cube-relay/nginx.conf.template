@@ -8,6 +8,30 @@ map $http_upgrade $relay_connection {
     ''      '';
 }
 
+# Fallbacks for errors produced here. The proxy never intercepts an
+# application response, including a provider rejection with the same status.
+map $status $relay_error_code {
+    400 invalid_request;
+    401 invalid_api_key;
+    403 access_denied;
+    404 route_not_found;
+    405 method_not_allowed;
+    408 request_timeout;
+    411 length_required;
+    413 request_body_too_large;
+    414 uri_too_long;
+    415 unsupported_media_type;
+    416 range_not_satisfiable;
+    429 rate_limit_exceeded;
+    431 request_header_too_large;
+    501 api_not_implemented;
+    502 bad_gateway;
+    503 service_unavailable;
+    504 gateway_timeout;
+    505 http_version_not_supported;
+    default server_error;
+}
+
 server {
     listen 8443 ssl;
     server_name relay.cubework.me;
@@ -39,6 +63,22 @@ server {
     location ~ ^/api/verification/?$ {
         limit_req zone=relay_verification burst=5 nodelay;
         proxy_pass $relay_upstream;
+    }
+
+    proxy_intercept_errors off;
+    error_page 400 401 403 404 405 408 411 413 414 415 416 429 431 500 501 502 503 504 505 /__relay_local_error;
+    location = /__relay_local_error {
+        internal;
+        default_type application/json;
+        add_header X-Relay-Error-Source relay always;
+        add_header X-Relay-Error-Code $relay_error_code always;
+        add_header X-Oneapi-Request-Id $request_id always;
+        add_header Access-Control-Allow-Origin "*" always;
+        add_header Access-Control-Expose-Headers "X-Relay-Error-Source, X-Relay-Error-Code, X-Oneapi-Request-Id" always;
+        if ($request_uri ~ "^/api/") {
+            return 200 '{"success":false,"code":"$relay_error_code","message":"$relay_error_code"}';
+        }
+        return 200 '{"error":{"message":"$relay_error_code","type":"new_api_error","code":"$relay_error_code"}}';
     }
 
     location / {

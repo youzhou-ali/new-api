@@ -448,6 +448,10 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 
 		service.ResetStatusCode(newAPIError, c.GetString("status_code_mapping"))
+		if newAPIError.GetErrorCode() == types.ErrorCodePromptBlocked {
+			newAPIError.FromUpstream()
+		}
+		service.MarkRelayError(c, newAPIError)
 
 		switch info.RelayFormat {
 		case types.RelayFormatClaude:

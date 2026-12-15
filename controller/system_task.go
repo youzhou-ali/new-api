@@ -14,7 +14,7 @@ import (
 func CreateLogCleanupSystemTask(c *gin.Context) {
 	targetTimestamp, _ := strconv.ParseInt(c.Query("target_timestamp"), 10, 64)
 	if targetTimestamp == 0 {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "target timestamp is required",
 		})
@@ -37,7 +37,7 @@ func CreateLogCleanupSystemTask(c *gin.Context) {
 func GetCurrentSystemTask(c *gin.Context) {
 	taskType := c.Query("type")
 	if taskType == "" {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "type is required",
 		})
@@ -72,7 +72,7 @@ func ListSystemTasks(c *gin.Context) {
 		Limit  int `form:"limit"`
 	}
 	if err := c.ShouldBindQuery(&query); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
 		return
 	}
 
@@ -98,7 +98,7 @@ func ListSystemTasks(c *gin.Context) {
 func DeleteSystemTaskHistory(c *gin.Context) {
 	var filter model.SystemTaskFilter
 	if err := c.ShouldBindQuery(&filter); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
 		return
 	}
 	deleted, err := model.DeleteSystemTaskHistory(filter)
@@ -116,7 +116,7 @@ func DeleteSystemTaskHistory(c *gin.Context) {
 func GetSystemTask(c *gin.Context) {
 	taskID := c.Param("task_id")
 	if taskID == "" {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "task id is required",
 		})
@@ -129,7 +129,7 @@ func GetSystemTask(c *gin.Context) {
 		return
 	}
 	if task == nil {
-		c.JSON(http.StatusNotFound, gin.H{
+		common.ApiFailure(c, http.StatusNotFound, gin.H{
 			"success": false,
 			"message": "task not found",
 		})

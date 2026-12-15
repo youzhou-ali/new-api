@@ -220,7 +220,7 @@ func GetTokenStatus(c *gin.Context) {
 func GetTokenUsage(c *gin.Context) {
 	authHeader := c.GetHeader("Authorization")
 	if authHeader == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{
+		common.ApiFailure(c, http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "No Authorization header",
 		})
@@ -229,7 +229,7 @@ func GetTokenUsage(c *gin.Context) {
 
 	parts := strings.Split(authHeader, " ")
 	if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
-		c.JSON(http.StatusUnauthorized, gin.H{
+		common.ApiFailure(c, http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "Invalid Bearer token",
 		})

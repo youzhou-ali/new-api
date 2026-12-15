@@ -5,6 +5,8 @@ import (
 )
 
 type TaskError struct {
+	// Independent of LocalError, which controls the existing retry policy.
+	UpstreamResponse bool `json:"-"`
 	// NoRetry prevents duplicate upstream work after a response has been accepted.
 	NoRetry    bool   `json:"-"`
 	Code       string `json:"code"`

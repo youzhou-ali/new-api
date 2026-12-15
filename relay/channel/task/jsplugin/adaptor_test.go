@@ -1298,10 +1298,15 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 			assert.Equal(t, "720p", fields["resolution"])
 			assert.Equal(t, "16:9", fields["aspect_ratio"])
 			assert.Equal(t, []any{"https://cdn.example/reference.png"}, fields["reference_images"])
-			assert.Equal(t, map[string]any{
+			wantError := map[string]any{
 				"code": "provider_error", "message": "provider rejected request",
 				"detail": map[string]any{"retryable": false},
-			}, fields["error"])
+			}
+			if tc.status == model.TaskStatusFailure {
+				wantError["relay_source"] = "unknown"
+				wantError["relay_code"] = "task_failed"
+			}
+			assert.Equal(t, wantError, fields["error"])
 		})
 	}
 }
@@ -1344,7 +1349,7 @@ func TestTaskAdaptorPreservesOpenAIVideoFailureSlotsAndOwnsLifecycle(t *testing.
 	rendered, err := adaptor.ConvertToOpenAIVideo(task)
 
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"provider rejected request","code":"provider_error"}}`, string(rendered))
+	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"provider rejected request","code":"provider_error","relay_source":"unknown","relay_code":"task_failed"}}`, string(rendered))
 }
 
 func TestTaskAdaptorBoundsNativeUsageBeforeQuotaCalculation(t *testing.T) {

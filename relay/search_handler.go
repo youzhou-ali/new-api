@@ -157,7 +157,11 @@ func PerformSearch(c *gin.Context, info *relaycommon.RelayInfo) (*dto.SearchResp
 		if status < 400 {
 			status = http.StatusBadGateway
 		}
-		return nil, types.NewOpenAIError(errors.New(i18n.T(c, i18n.MsgSearchUpstreamFailed)), types.ErrorCodeBadResponseStatusCode, status)
+		failure := types.NewOpenAIError(errors.New(i18n.T(c, i18n.MsgSearchUpstreamFailed)), types.ErrorCodeBadResponseStatusCode, status)
+		if resp.StatusCode >= 400 {
+			failure.FromUpstream()
+		}
+		return nil, failure
 	}
 	info.SetFirstResponseTime()
 	const maxSearchResponseBytes = 8 << 20
@@ -167,7 +171,11 @@ func PerformSearch(c *gin.Context, info *relaycommon.RelayInfo) (*dto.SearchResp
 	}
 	results, valid := normalizeSearchResults(info.ChannelType, raw)
 	if !valid {
-		return nil, types.NewOpenAIError(errors.New(i18n.T(c, i18n.MsgSearchInvalidResponse)), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		failure := types.NewOpenAIError(errors.New(i18n.T(c, i18n.MsgSearchInvalidResponse)), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		if searchProviderRejected(info.ChannelType, raw) {
+			failure.FromUpstream()
+		}
+		return nil, failure
 	}
 	if len(request.Domains) > 0 {
 		// Providers differ on subdomains and leakage; the contract is that no
@@ -187,6 +195,21 @@ func PerformSearch(c *gin.Context, info *relaycommon.RelayInfo) (*dto.SearchResp
 		results = results[:*request.MaxResults]
 	}
 	return &dto.SearchResponse{ID: c.GetString(common.RequestIdKey), Model: info.OriginModelName, Query: request.Query, Results: results}, nil
+}
+
+// A 200 with an explicit provider error is different from a malformed
+// success payload. Only inspect error fields, never infer from free text.
+func searchProviderRejected(channelType int, raw []byte) bool {
+	switch channelType {
+	case constant.ChannelTypeTavily, constant.ChannelTypeBraveSearch:
+		return gjson.GetBytes(raw, "error").String() != ""
+	case constant.ChannelTypeBochaSearch:
+		code := gjson.GetBytes(raw, "code")
+		return code.Type == gjson.Number && code.Float() != 200
+	case constant.ChannelTypeBaiduSearch:
+		return gjson.GetBytes(raw, "code").String() != "" || gjson.GetBytes(raw, "error").String() != ""
+	}
+	return false
 }
 
 func normalizeSearchResults(channelType int, raw []byte) ([]dto.SearchResult, bool) {

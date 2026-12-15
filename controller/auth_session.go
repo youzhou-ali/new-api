@@ -114,7 +114,7 @@ func DeleteLoginSession(c *gin.Context) {
 	}
 	sid := strings.TrimSpace(c.Param("sid"))
 	if sid == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "code": "AUTH_SESSION_ID_REQUIRED", "message": "session id is required"})
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{"success": false, "code": "AUTH_SESSION_ID_REQUIRED", "message": "session id is required"})
 		return
 	}
 	revoked, err := model.RevokeUserSession(identity.UserID, sid, "user_revoked")
@@ -123,7 +123,7 @@ func DeleteLoginSession(c *gin.Context) {
 		return
 	}
 	if !revoked {
-		c.JSON(http.StatusNotFound, gin.H{"success": false, "code": "AUTH_SESSION_NOT_FOUND", "message": "session not found"})
+		common.ApiFailure(c, http.StatusNotFound, gin.H{"success": false, "code": "AUTH_SESSION_NOT_FOUND", "message": "session not found"})
 		return
 	}
 	if rawRefreshToken, cookieErr := c.Cookie(service.RefreshCookieName); cookieErr == nil {
@@ -151,7 +151,7 @@ func RevokeOtherLoginSessions(c *gin.Context) {
 func requireBrowserSession(c *gin.Context) (service.AuthIdentity, bool) {
 	identity, ok := middleware.GetSessionAuthIdentity(c)
 	if !ok {
-		c.JSON(http.StatusForbidden, gin.H{
+		common.ApiFailure(c, http.StatusForbidden, gin.H{
 			"success": false,
 			"code":    "AUTH_SESSION_REQUIRED",
 			"message": "a dashboard login session is required",
@@ -172,7 +172,7 @@ func writeAuthSessionError(c *gin.Context, err error) {
 		// failure is indistinguishable from the client side.
 		logger.LogError(c.Request.Context(), common.LogText("auth session internal error (%s %s): %v", c.Request.Method, c.Request.URL.Path, err))
 	}
-	c.JSON(status, gin.H{"success": false, "code": code, "message": http.StatusText(status)})
+	common.ApiFailure(c, status, gin.H{"success": false, "code": code, "message": http.StatusText(status)})
 }
 
 func setAuthNoStore(c *gin.Context) {

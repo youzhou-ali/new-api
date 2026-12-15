@@ -90,7 +90,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	}
 	if outcome == nil || outcome.Task == nil || outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	task := outcome.Task
@@ -116,26 +116,26 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	view, err := service.BuildTaskPluginView(task)
 	if err != nil {
 		logger.LogError(c, common.LogText("build task protocol view failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	viewValue, err := taskPluginProtocolJSONValue(view)
 	if err != nil {
 		logger.LogError(c, common.LogText("encode task protocol view failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	payload, err := pinned.Plugin.Engine.CallPathWithAdmissionTimeout(c.Request.Context(), deps.admissionTimeout, "protocols", []string{pinned.Protocol, "render"}, protocolRequest.JSValue(), viewValue)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol image render hook failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	response, ok := payload.(map[string]any)
 	data, hasData := response["data"].([]any)
 	if !ok || !hasData {
 		logger.LogError(c, common.LogText("task protocol image render hook must return an object with a data array"))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	if _, present := response["created"]; !present {
@@ -227,34 +227,7 @@ func taskPluginImageResponseFormat(request pluginruntime.ProtocolRequestContext)
 	return ""
 }
 
-// respondTaskPluginImageError writes an OpenAI error envelope for the Images
-// API. DashScope failure bodies arrive as JSON {code, message}; their message
-// is surfaced so a client sees the vendor reason instead of raw JSON.
 func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
-	status := http.StatusInternalServerError
-	if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
-		status = taskErr.StatusCode
-	}
-	code := taskErr.Code
-	message := taskErr.Message
-	var upstream struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if common.UnmarshalJsonStr(message, &upstream) == nil && strings.TrimSpace(upstream.Message) != "" {
-		message = upstream.Message
-		if strings.TrimSpace(upstream.Code) != "" {
-			code = upstream.Code
-		}
-	}
-	errorType := "new_api_error"
-	if status < http.StatusInternalServerError {
-		errorType = "invalid_request_error"
-	}
-	c.JSON(status, gin.H{"error": gin.H{
-		"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
-		"type":    errorType,
-		"code":    code,
-	}})
+	respondTaskAPIError(c, taskErr, false)
 }

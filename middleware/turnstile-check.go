@@ -28,7 +28,7 @@ func TurnstileCheck() gin.HandlerFunc {
 			})
 			if err != nil {
 				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
+				common.ApiFailure(c, http.StatusOK, gin.H{
 					"success": false,
 					"message": err.Error(),
 				})
@@ -40,7 +40,7 @@ func TurnstileCheck() gin.HandlerFunc {
 			err = common.DecodeJson(rawRes.Body, &res)
 			if err != nil {
 				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
+				common.ApiFailure(c, http.StatusOK, gin.H{
 					"success": false,
 					"message": err.Error(),
 				})

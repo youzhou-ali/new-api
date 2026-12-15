@@ -73,7 +73,10 @@ func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
 				} else {
 					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)
 				}
-				assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)
+				rejected := performRateLimitRequest(router, "/completed", "127.0.0.1:1000")
+				require.Equal(t, http.StatusTooManyRequests, rejected.Code)
+				assert.Equal(t, "relay", rejected.Header().Get("X-Relay-Error-Source"))
+				assert.Contains(t, rejected.Body.String(), `"code":"rate_limit_exceeded"`)
 			})
 		}
 	}
@@ -134,7 +137,7 @@ func TestModelMemoryRateLimitRejectionsReturnOpenAIError(t *testing.T) {
 			want, err := common.Marshal(gin.H{"error": gin.H{
 				"message": common.MessageWithRequestId(message, "req-limited"),
 				"type":    "new_api_error",
-				"code":    "",
+				"code":    "rate_limit_exceeded",
 			}})
 			require.NoError(t, err)
 			assert.JSONEq(t, string(want), resp.Body.String())

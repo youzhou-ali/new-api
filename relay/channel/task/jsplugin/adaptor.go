@@ -1066,6 +1066,19 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	rendered["object"] = host.Object
 	delete(rendered, "task_id")
 	rendered["status"] = host.Status
+	if task.Status == model.TaskStatusFailure {
+		// Preserve plugin-supplied failure details and extensions.
+		if rendered["error"] == nil {
+			rendered["error"] = map[string]any{"code": "task_failed", "message": "The task failed."}
+		}
+		if detail, ok := rendered["error"].(map[string]any); ok {
+			if detail["code"] == nil || detail["code"] == "" {
+				detail["code"] = "task_failed"
+			}
+			detail["relay_source"] = "unknown"
+			detail["relay_code"] = "task_failed"
+		}
+	}
 	rendered["progress"] = host.Progress
 	rendered["created_at"] = host.CreatedAt
 	rendered["model"] = host.Model

@@ -24,8 +24,10 @@ type PluginResponsesResponse struct {
 }
 
 type PluginResponsesError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	RelaySource string `json:"relay_source,omitempty"`
+	RelayCode   string `json:"relay_code,omitempty"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
 }
 
 type PluginResponsesIncompleteDetail struct {

@@ -453,7 +453,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						// rejected request; keep the client-facing type stable.
 						rejection.Error = &types.OpenAIError{Type: "invalid_request_error", Message: event.Message, Code: event.Code}
 					}
-					rejected := types.WithOpenAIError(*rejection.Error, rejection.Status, types.ErrOptionWithSkipRetry())
+					rejected := types.WithOpenAIError(*rejection.Error, rejection.Status, types.ErrOptionWithSkipRetry()).FromUpstream()
 					if rejected.StatusCode < 400 || rejected.StatusCode > 599 {
 						rejected.StatusCode = http.StatusBadRequest
 					}
@@ -895,14 +895,13 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 	if status == 0 {
 		status = http.StatusInternalServerError
 	}
-	openaiErr := apiErr.ToOpenAIError(upstreamURLs...)
-	return common.Marshal(&responsesWSErrorEvent{
-		Type:     "error",
-		Status:   status,
-		EventID:  eventID,
-		StreamID: streamID,
-		Error:    &openaiErr,
-	})
+	return common.Marshal(struct {
+		Type     string                    `json:"type"`
+		Status   int                       `json:"status"`
+		EventID  string                    `json:"event_id,omitempty"`
+		StreamID string                    `json:"stream_id,omitempty"`
+		Error    service.OpenAIStreamError `json:"error"`
+	}{"error", status, eventID, streamID, service.StreamError(apiErr, upstreamURLs...)})
 }
 
 // checkResponsesWSModelAccess applies the token model limit with the same name

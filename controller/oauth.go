@@ -243,7 +243,7 @@ func HandleOAuth(c *gin.Context) {
 		if errorDescription == "" {
 			errorDescription = errorCode
 		}
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": errorDescription,
 		})
