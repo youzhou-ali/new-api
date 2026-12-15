@@ -449,7 +449,7 @@ func (m *PluginResponsesMachine) ApplyTick(result ProtocolEventResult, taskStatu
 	}
 	if strings.EqualFold(strings.TrimSpace(taskStatus), "FAILURE") {
 		m.metadata["task_status"] = pluginResponseStatusFailed
-		return []dto.PluginResponsesStreamEvent{m.fail("server_error", "The task failed.")}, nil
+		return []dto.PluginResponsesStreamEvent{m.fail("unknown", "task_failed", "The task failed.")}, nil
 	}
 
 	outputTexts := make(map[int]string)
@@ -510,7 +510,7 @@ func (m *PluginResponsesMachine) ApplyTick(result ProtocolEventResult, taskStatu
 			events = append(events, m.appendOutput(outputTexts[index])...)
 		case "error":
 			events = append(events, m.fail(
-				"server_error",
+				"unknown", "task_failed",
 				"The task failed.",
 			))
 			return events, nil
@@ -521,7 +521,7 @@ func (m *PluginResponsesMachine) ApplyTick(result ProtocolEventResult, taskStatu
 	case "SUCCESS":
 		events = append(events, m.complete())
 	case "FAILURE":
-		events = append(events, m.fail("server_error", "The task failed."))
+		events = append(events, m.fail("unknown", "task_failed", "The task failed."))
 	default:
 		if result.Done {
 			events = append(events, m.incomplete())
@@ -541,7 +541,7 @@ func (m *PluginResponsesMachine) FailureEvent(taskStatus ...string) (dto.PluginR
 		return dto.PluginResponsesStreamEvent{}, errors.New("response is already terminal")
 	}
 	m.setPersistedTaskStatus(taskStatus)
-	return m.fail("server_error", "The task could not be observed."), nil
+	return m.fail("relay", "task_observation_failed", "The task could not be observed."), nil
 }
 
 func (m *PluginResponsesMachine) TimeoutEvent(taskStatus ...string) (dto.PluginResponsesStreamEvent, error) {
@@ -592,7 +592,7 @@ func (m *PluginResponsesMachine) FinalResponse(payload any, taskStatus string) (
 	m.terminal = true
 	response, err := pluginResponseMap(m.responseSnapshot(&dto.PluginResponsesError{
 		Code:    "server_error",
-		Message: "The task failed.",
+		Message: "The task failed.", RelaySource: "unknown", RelayCode: "task_failed",
 	}))
 	if err != nil {
 		return nil, err
@@ -635,7 +635,7 @@ func (m *PluginResponsesMachine) FailureResponse(taskStatus ...string) (*dto.Plu
 	m.terminal = true
 	return m.responseSnapshot(&dto.PluginResponsesError{
 		Code:    "server_error",
-		Message: "The task could not be observed.",
+		Message: "The task could not be observed.", RelaySource: "relay", RelayCode: "task_observation_failed",
 	}), nil
 }
 
@@ -952,13 +952,13 @@ func (m *PluginResponsesMachine) incomplete() dto.PluginResponsesStreamEvent {
 	return m.responseEvent("response.incomplete")
 }
 
-func (m *PluginResponsesMachine) fail(code, message string) dto.PluginResponsesStreamEvent {
+func (m *PluginResponsesMachine) fail(source, code, message string) dto.PluginResponsesStreamEvent {
 	m.status = pluginResponseStatusFailed
 	m.terminal = true
 	return m.event(dto.PluginResponsesStreamEvent{
 		Type: "response.failed",
 		Response: m.responseSnapshot(&dto.PluginResponsesError{
-			Code:    code,
+			Code: "server_error", RelaySource: source, RelayCode: code,
 			Message: message,
 		}),
 	})

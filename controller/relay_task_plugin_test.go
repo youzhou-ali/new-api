@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -659,4 +660,103 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, []string{"reserve", "refund"}, events)
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
+	respondTaskAPIError(c, taskErr, true)
+	assert.Equal(t, "unknown", c.Writer.Header().Get(common.RelayErrorSourceHeader))
+	assert.Equal(t, "insufficient_user_quota", c.Writer.Header().Get(common.RelayErrorCodeHeader))
+}
+
+func TestMediaSubmissionRejectionContract(t *testing.T) {
+	previous := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = false
+	t.Cleanup(func() { constant.ErrorLogEnabled = previous })
+	for _, tc := range []struct {
+		name         string
+		failure      *dto.TaskError
+		source, code string
+	}{
+		{"account balance", &dto.TaskError{Code: "insufficient_user_quota", Message: "balance", StatusCode: 403}, "relay", "insufficient_user_quota"},
+		{"token reservation", &dto.TaskError{Code: "pre_consume_token_quota_failed", Message: "reservation", StatusCode: 403}, "relay", "pre_consume_token_quota_failed"},
+		{"bad body", service.TaskErrorWrapperLocal(errors.New("invalid file"), "plugin_request_invalid", 400), "relay", "invalid_request"},
+		{"pricing", service.TaskErrorWrapper(errors.New("no pricing"), "model_price_error", 400), "relay", "model_price_error"},
+		{"unsupported body", &dto.TaskError{Message: "invalid media", StatusCode: 415, LocalError: true}, "relay", "unsupported_media_type"},
+		{"body size", service.TaskErrorWrapperLocal(errors.New("too large"), "read_request_body_failed", 413), "relay", "request_body_too_large"},
+		{"vendor name collision", service.UpstreamTaskError([]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","param":"model","message":"unsupported"}}`), 503), "upstream", "model_not_found"},
+	} {
+		for _, path := range []string{"/v1/images/generations", "/v1/images/edits", "/v1/videos"} {
+			t.Run(tc.name+path, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+				if path == "/v1/videos" {
+					respondTaskSubmissionError(c, tc.failure)
+				} else {
+					respondTaskPluginImageError(c, tc.failure)
+				}
+				require.Equal(t, tc.failure.StatusCode, w.Code)
+				assert.Equal(t, tc.source, w.Header().Get("X-Relay-Error-Source"))
+				var body struct {
+					Code  string                                      `json:"code"`
+					Error struct{ Code, Type, Message, Param string } `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+				assert.Equal(t, tc.code, body.Error.Code)
+				if tc.source == "relay" {
+					assert.Equal(t, "new_api_error", body.Error.Type)
+				} else {
+					assert.Equal(t, "invalid_request_error", body.Error.Type)
+					assert.Equal(t, "model", body.Error.Param)
+					assert.Equal(t, "unsupported", body.Error.Message)
+				}
+				if path == "/v1/videos" {
+					assert.Equal(t, tc.failure.Code, body.Code)
+				}
+			})
+		}
+	}
+}
+
+func TestTaskFailureProvenanceAndRedaction(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, tc := range []struct {
+		name           string
+		err            *dto.TaskError
+		source, header string
+		want           any
+	}{
+		{"flat numeric", service.UpstreamTaskError([]byte(`{"code":1001,"msg":"invalid api_key:sk-secret at 10.0.1.9"}`), 400), "upstream", "upstream_error", float64(1001)},
+		{"nested numeric", service.UpstreamTaskError([]byte(`{"code":42,"error":{"message":"bad api_key:sk-secret","type":"invalid_request_error","code":"foo"}}`), 400), "upstream", "upstream_error", "foo"},
+		{"vendor saturation", service.UpstreamTaskError([]byte(`{"error":{"message":"vendor limited","code":"quota"}}`), 429), "upstream", "upstream_error", "quota"},
+		{"html", service.UpstreamTaskError([]byte("<html>proxy failure api_key:sk-secret</html>"), 502), "upstream", "upstream_error", "fail_to_fetch_task"},
+		{"disconnect", service.TaskErrorWrapper(errors.New("10.0.1.9"), "do_request_failed", 500), "unknown", "do_request_failed", "do_request_failed"},
+		{"poll timeout", service.TaskErrorWrapperLocal(errors.New("still running"), "task_timeout", 504), "unknown", "task_timeout", "task_timeout"},
+		{"accepted", &dto.TaskError{StatusCode: 502, Code: "plugin_submit_response_failed", NoRetry: true, Message: "api_key:sk-secret"}, "unknown", "plugin_submit_response_failed", "plugin_submit_response_failed"},
+		{"settlement", &dto.TaskError{StatusCode: 500, Code: "task_billing_settlement_failed"}, "unknown", "task_billing_settlement_failed", "task_billing_settlement_failed"},
+		{"missing", service.TaskErrorWrapperLocal(errors.New("missing"), "task_not_exist", 400), "relay", "task_not_found", "task_not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			respondTaskAPIError(c, tc.err, true)
+			assert.Equal(t, tc.source, w.Header().Get("X-Relay-Error-Source"))
+			assert.Equal(t, tc.header, w.Header().Get("X-Relay-Error-Code"))
+			assert.NotContains(t, w.Body.String(), "sk-secret")
+			assert.NotContains(t, w.Body.String(), "10.0.1.9")
+			assert.NotContains(t, w.Body.String(), "proxy failure")
+			var body struct {
+				Code, Message string
+				Error         struct {
+					Code    any
+					Message string
+				}
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, tc.want, body.Error.Code)
+			assert.Equal(t, tc.err.Code, body.Code)
+			if tc.err.StatusCode == http.StatusTooManyRequests {
+				assert.Equal(t, "vendor limited", body.Error.Message)
+				assert.NotEqual(t, tc.err.Message, body.Message)
+			}
+		})
+	}
 }

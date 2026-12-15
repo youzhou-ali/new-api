@@ -116,7 +116,7 @@ func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark st
 	)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (mark=%s): %v", mark, err))
-		c.Status(http.StatusInternalServerError)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(http.StatusText(http.StatusInternalServerError)))
 		c.Abort()
 		return
 	}
@@ -141,7 +141,7 @@ func writeRateLimited(c *gin.Context, retryAfterSeconds int64) {
 	if retryAfterSeconds > 0 {
 		c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))
 	}
-	c.Status(http.StatusTooManyRequests)
+	common.ApiErrorStatus(c, http.StatusTooManyRequests, errors.New(http.StatusText(http.StatusTooManyRequests)))
 	c.Abort()
 }
 
@@ -221,7 +221,7 @@ func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c
 		return func(c *gin.Context) {
 			userID := c.GetInt("id")
 			if userID == 0 {
-				c.Status(http.StatusUnauthorized)
+				common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(http.StatusText(http.StatusUnauthorized)))
 				c.Abort()
 				return
 			}
@@ -233,7 +233,7 @@ func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c
 	return func(c *gin.Context) {
 		userID := c.GetInt("id")
 		if userID == 0 {
-			c.Status(http.StatusUnauthorized)
+			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(http.StatusText(http.StatusUnauthorized)))
 			c.Abort()
 			return
 		}
@@ -251,7 +251,7 @@ func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, key
 	allowed, _, ttlSeconds, err := redisFixedWindowTake(c.Request.Context(), key, maxRequestNum, duration)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (key=%s): %v", key, err))
-		c.Status(http.StatusInternalServerError)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(http.StatusText(http.StatusInternalServerError)))
 		c.Abort()
 		return
 	}

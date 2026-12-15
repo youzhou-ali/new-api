@@ -189,7 +189,7 @@ func GetLogByKey(c *gin.Context) {
 	}
 	logs, err := model.GetLogByTokenId(tokenId)
 	if err != nil {
-		c.JSON(200, gin.H{
+		common.ApiFailure(c, 200, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})
@@ -288,7 +288,7 @@ func getLogsSelfUsage(c *gin.Context, byRef bool) {
 		rows, err = model.SumUserUsageTags(c.GetInt("id"), filter)
 	}
 	if errors.Is(err, model.ErrUsageRefsLimit) {
-		c.JSON(http.StatusOK, gin.H{"success": false, "code": "usage_refs_limit_exceeded", "message": err.Error()})
+		common.ApiFailure(c, http.StatusOK, gin.H{"success": false, "code": "usage_refs_limit_exceeded", "message": err.Error()})
 		return
 	}
 	if err != nil {

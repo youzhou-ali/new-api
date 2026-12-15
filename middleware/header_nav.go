@@ -110,7 +110,7 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 				RootAuth()(c)
 				return
 			}
-			c.JSON(http.StatusForbidden, gin.H{
+			common.ApiFailure(c, http.StatusForbidden, gin.H{
 				"success": false,
 				"message": fmt.Sprintf("%s is disabled", module),
 			})

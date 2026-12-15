@@ -191,10 +191,12 @@ var GeminiSafetySetting string
 var CohereSafetySetting string
 
 const (
-	RequestIdKey         = "X-Oneapi-Request-Id"
-	UpstreamRequestIdKey = "X-Upstream-Request-Id"
-	UsageTagKey          = "X-Usage-Tag"
-	UsageRefKey          = "X-Usage-Ref"
+	RequestIdKey           = "X-Oneapi-Request-Id"
+	UpstreamRequestIdKey   = "X-Upstream-Request-Id"
+	RelayErrorSourceHeader = "X-Relay-Error-Source"
+	RelayErrorCodeHeader   = "X-Relay-Error-Code"
+	UsageTagKey            = "X-Usage-Tag"
+	UsageRefKey            = "X-Usage-Ref"
 )
 
 const (

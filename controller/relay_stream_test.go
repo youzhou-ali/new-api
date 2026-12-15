@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -117,6 +118,7 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 	}))
 	defer upstream.Close()
 	engine := gin.New()
+	engine.Use(middleware.ErrorHeaders())
 	engine.POST("/v1/messages", func(c *gin.Context) {
 		stop := helper.StartStreamKeepAlive(c, 10*time.Millisecond)
 		defer stop()
@@ -134,7 +136,8 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 				return
 			}
 			if response.StatusCode == http.StatusTooManyRequests {
-				response.Body.Close()
+				first := service.RelayErrorHandler(c, response, false)
+				assert.True(t, first.UpstreamResponse)
 				continue
 			}
 			_, _ = io.Copy(c.Writer, response.Body)
@@ -167,6 +170,8 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(body), "data: ok\n\n")
 	require.Equal(t, int32(2), attempts.Load())
+	require.Empty(t, response.Header.Get("X-Relay-Error-Source"))
+	require.Empty(t, response.Header.Get("X-Relay-Error-Code"))
 }
 
 func TestRelayKeepAlivePreservesValidationErrors(t *testing.T) {
@@ -287,6 +292,8 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 			require.Contains(t, recorder.Body.String(), "upstream rejected input")
+			require.Contains(t, recorder.Body.String(), `"relay_source":"unknown"`)
+			require.Contains(t, recorder.Body.String(), `"relay_code":"bad_response_status_code"`)
 			require.NotContains(t, recorder.Body.String(), "provider.example")
 			status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			require.True(t, ok)
@@ -322,4 +329,30 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	_, err := c.Writer.WriteString("data: done\n\n")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
+}
+
+func TestImageRelayErrorSource(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 413, 429, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			payload := `{"error":{"message":"bad frame_count","param":"frame_count","type":"invalid_request_error","code":"rate_limit_exceeded"}}`
+			response := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(payload))}
+			apiErr := service.RelayErrorHandler(context.Background(), response, false)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			respondOpenAIError(c, apiErr)
+			require.Equal(t, status, w.Code)
+			assert.Equal(t, "upstream", w.Header().Get("X-Relay-Error-Source"))
+			assert.Equal(t, "upstream_error", w.Header().Get("X-Relay-Error-Code"))
+			assert.JSONEq(t, payload, w.Body.String())
+		})
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"quality":"low"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	Relay(c, types.RelayFormatOpenAIImage)
+	require.Equal(t, 400, w.Code)
+	assert.Equal(t, "relay", w.Header().Get("X-Relay-Error-Source"))
+	assert.Contains(t, w.Body.String(), `"code":"invalid_request"`)
 }

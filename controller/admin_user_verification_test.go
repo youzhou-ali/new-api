@@ -229,7 +229,7 @@ func TestCreateUserRejectsNonStandardRole(t *testing.T) {
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 			assert.Equal(t, http.StatusOK, response.Code)
 			assert.False(t, result.Success)
-			assert.Empty(t, result.Code)
+			assert.Equal(t, "operation_failed", result.Code)
 			var count int64
 			require.NoError(t, model.DB.Model(&model.User{}).Where("username = ?", username).Count(&count).Error)
 			assert.Zero(t, count)

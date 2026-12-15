@@ -883,7 +883,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 	if req.ID <= 0 {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "invalid channel id",
 		})
@@ -939,7 +939,7 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 	if req.ID <= 0 {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "invalid channel id",
 		})

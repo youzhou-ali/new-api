@@ -284,6 +284,23 @@ func ApiErrorStatus(c *gin.Context, status int, err error, fields ...gin.H) {
 	for _, extra := range fields {
 		maps.Copy(body, extra)
 	}
+	ApiFailure(c, status, body)
+}
+
+// ApiFailure keeps the web console's HTTP 200 business failures and its
+// existing auth, verification and domain-specific codes.
+func ApiFailure(c *gin.Context, status int, body gin.H) {
+	code, _ := body["code"].(string)
+	if code == "" && status == http.StatusUnauthorized {
+		code = "AUTH_UNAUTHORIZED"
+	}
+	// A dashboard proxy may already have attributed a provider rejection.
+	if source := c.Writer.Header().Get(RelayErrorSourceHeader); source != "upstream" && source != "unknown" {
+		MarkLocalError(c, status, code)
+	}
+	if body["code"] == nil || body["code"] == "" {
+		body["code"] = LocalErrorCode(status, code)
+	}
 	c.JSON(status, body)
 }
 
@@ -306,7 +323,7 @@ func ApiSuccessT(c *gin.Context, key string, data any, params ...map[string]any)
 }
 
 func ApiErrorMsg(c *gin.Context, msg string) {
-	c.JSON(http.StatusOK, gin.H{
+	ApiFailure(c, http.StatusOK, gin.H{
 		"success": false,
 		"message": msg,
 	})
@@ -323,11 +340,7 @@ func ApiSuccess(c *gin.Context, data any) {
 // ApiErrorI18n returns a translated error message based on the user's language preference
 // key is the i18n message key, args is optional template data
 func ApiErrorI18n(c *gin.Context, key string, args ...map[string]any) {
-	msg := TranslateMessage(c, key, args...)
-	c.JSON(http.StatusOK, gin.H{
-		"success": false,
-		"message": msg,
-	})
+	ApiErrorMsg(c, TranslateMessage(c, key, args...))
 }
 
 // ApiSuccessI18n returns a translated success message based on the user's language preference

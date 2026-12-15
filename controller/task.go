@@ -54,7 +54,7 @@ func GetTask(c *gin.Context) {
 	if task.Status == model.TaskStatusSuccess && taskFailReasonIsLegacyResultURL(task.FailReason) {
 		failReason = ""
 	}
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"task_id":     task.TaskID,
 		"platform":    task.Platform,
 		"status":      task.Status,
@@ -62,7 +62,11 @@ func GetTask(c *gin.Context) {
 		"fail_reason": failReason,
 		"created_at":  createdAt,
 		"finished_at": task.FinishTime,
-	})
+	}
+	if task.Status == model.TaskStatusFailure {
+		response["error"] = gin.H{"code": "task_failed", "message": failReason, "relay_source": "unknown", "relay_code": "task_failed"}
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func GetTaskArtifacts(c *gin.Context) {
@@ -303,8 +307,11 @@ func writeTaskArtifactError(c *gin.Context, status int, code, message string) {
 		message = "Task or artifact not found"
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/api/") {
-		c.JSON(status, gin.H{"success": false, "code": code, "message": message})
+		common.ApiFailure(c, status, gin.H{"success": false, "code": code, "message": message})
 		return
+	}
+	if c.Writer.Header().Get(common.RelayErrorSourceHeader) == "" {
+		common.MarkLocalError(c, status, code)
 	}
 	c.JSON(status, gin.H{
 		"error": gin.H{

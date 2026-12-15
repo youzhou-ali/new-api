@@ -23,7 +23,8 @@ func SessionCookieOriginGuard() gin.HandlerFunc {
 		}
 		origin, ok := requestBrowserOrigin(c.Request)
 		if !ok || !isAllowedSessionOrigin(c.Request, origin) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			c.Abort()
+			common.ApiFailure(c, http.StatusForbidden, gin.H{
 				"success": false,
 				"code":    "AUTH_ORIGIN_FORBIDDEN",
 				"message": "request origin is not allowed",

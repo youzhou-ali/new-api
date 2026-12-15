@@ -329,7 +329,7 @@ func serveTaskPluginProtocol(
 		outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=submission_failed generation=%d plugin=%q reason=invalid_durable_outcome", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	logger.LogDebug(
@@ -415,7 +415,7 @@ func streamTaskPluginProtocol(
 	created, err := machine.CreatedEvent()
 	if err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=observation_failed generation=%d plugin=%q mode=stream stage=created_event reason=state_machine_error", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	helper.SetEventStreamHeaders(c)
@@ -1130,7 +1130,7 @@ func writeTaskPluginProtocolFailureResponse(
 		response, err := machine.FinalResponse(nil, taskStatus)
 		if err != nil {
 			logger.LogError(c, common.LogText("task protocol terminal failure response failed: %s", err.Error()))
-			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+			respondTaskPresentationError(c)
 			return
 		}
 		c.JSON(http.StatusOK, response)
@@ -1139,7 +1139,7 @@ func writeTaskPluginProtocolFailureResponse(
 	response, err := machine.FailureResponse(taskStatus)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol failure response failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	c.JSON(http.StatusOK, response)
@@ -1153,7 +1153,7 @@ func writeTaskPluginProtocolTimeoutResponse(
 	response, err := machine.TimeoutResponse(lastStatus)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol timeout response failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondTaskPresentationError(c)
 		return
 	}
 	c.JSON(http.StatusOK, response)
@@ -1259,10 +1259,26 @@ func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStrea
 	return nil
 }
 
+// Presentation can fail after the upstream task has already been billed.
+func respondTaskPresentationError(c *gin.Context) {
+	service.MarkUnknownError(c, "task_protocol_error")
+	respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+}
+
 func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError) {
 	status := http.StatusInternalServerError
-	if taskErr != nil && taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
-		status = taskErr.StatusCode
+	if taskErr != nil {
+		if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
+			status = taskErr.StatusCode
+		}
+		service.MarkTaskError(c, taskErr)
+		if !taskErr.UpstreamResponse {
+			switch taskErr.Code {
+			case "token_quota_exhausted", "insufficient_user_quota", "pre_consume_token_quota_failed", "model_price_error":
+				respondPluginProtocolError(c, status, taskErr.Code, "Task protocol request was denied")
+				return
+			}
+		}
 	}
 	switch status {
 	case http.StatusBadRequest:
@@ -1283,6 +1299,12 @@ func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError
 }
 
 func respondPluginProtocolError(c *gin.Context, status int, code, message string) {
+	if c.Writer.Header().Get(common.RelayErrorSourceHeader) == "" {
+		common.MarkLocalError(c, status, code)
+	}
+	if status == http.StatusRequestEntityTooLarge && c.Writer.Header().Get(common.RelayErrorSourceHeader) == "relay" {
+		code = "request_body_too_large"
+	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"message": message,

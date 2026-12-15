@@ -21,11 +21,9 @@ func AnonymousRequestBodyLimit() gin.HandlerFunc {
 		limitedBody, err := readAnonymousRequestBody(originalBody, maxBytes)
 		_ = originalBody.Close()
 		if err != nil {
-			if common.IsRequestBodyTooLargeError(err) {
-				c.AbortWithStatus(http.StatusRequestEntityTooLarge)
-				return
-			}
-			c.AbortWithStatus(http.StatusBadRequest)
+			status := invalidRequestStatus(err)
+			c.Abort()
+			common.ApiFailure(c, status, gin.H{"success": false, "message": http.StatusText(status)})
 			return
 		}
 

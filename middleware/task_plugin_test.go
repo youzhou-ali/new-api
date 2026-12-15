@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,8 +25,10 @@ import (
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -242,6 +245,8 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	recorder = httptest.NewRecorder()
 	router.ServeHTTP(recorder, form)
 	assert.Equal(t, http.StatusUnsupportedMediaType, recorder.Code, "submit routes still refuse url-encoded forms")
+	assert.Equal(t, "unsupported_media_type", recorder.Header().Get(common.RelayErrorCodeHeader))
+	assert.Contains(t, recorder.Body.String(), `"code":"unsupported_media_type"`)
 
 	// A route scoped to models reads the model from a JSON body.
 	router.POST("/vendor/scoped", pinTaskPluginRoute(plugin, 1), PrepareTaskPluginRoute(), func(c *gin.Context) {
@@ -841,6 +846,48 @@ func TestTaskPluginEndpointUsesOneCanonicalModelForDuplicateJSONKeys(t *testing.
 	}
 }
 
+func TestMediaRequestBodyLimit(t *testing.T) {
+	require.NoError(t, appI18n.Init())
+	previous := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() { constant.MaxRequestBodyMB = previous })
+	for _, path := range []string{"/v1/images/generations", "/v1/images/edits", "/v1/videos", "/v1/audio/transcriptions", "/v1/audio/translations"} {
+		t.Run(path, func(t *testing.T) {
+			router := gin.New()
+			router.Use(DecompressRequestMiddleware())
+			if !strings.HasPrefix(path, "/v1/audio/") {
+				router.Use(RouteTaskPluginEndpoint(), PrepareTaskPluginEndpoint())
+			}
+			router.POST(path, Distribute(), func(c *gin.Context) { t.Error("oversized media must stop before relay") })
+			var payload bytes.Buffer
+			contentType := "application/json"
+			if path == "/v1/images/generations" {
+				payload.WriteString(`{"model":"gpt-x","prompt":"` + strings.Repeat("a", 1<<20) + `"}`)
+			} else {
+				form := multipart.NewWriter(&payload)
+				require.NoError(t, form.WriteField("model", "gpt-x"))
+				field, filename := "image", "input.png"
+				if strings.HasPrefix(path, "/v1/audio/") {
+					field, filename = "file", "input.wav"
+				}
+				file, err := form.CreateFormFile(field, filename)
+				require.NoError(t, err)
+				_, err = file.Write(make([]byte, 1<<20))
+				require.NoError(t, err)
+				require.NoError(t, form.Close())
+				contentType = form.FormDataContentType()
+			}
+			req := httptest.NewRequest(http.MethodPost, path, &payload)
+			req.Header.Set("Content-Type", contentType)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.Equal(t, "relay", w.Header().Get("X-Relay-Error-Source"))
+			assert.Contains(t, w.Body.String(), `"code":"request_body_too_large"`)
+		})
+	}
+}
+
 func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
 	require.NoError(t, appI18n.Init())
 	require.NotNil(t, jsplugin.DefaultRegistry.Generation(), "the built-in plugins keep a routing generation, as in production")
@@ -930,6 +977,10 @@ func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 
 			assert.Equal(t, testCase.status, recorder.Code)
+			if testCase.status == http.StatusRequestEntityTooLarge {
+				assert.Equal(t, "request_body_too_large", recorder.Header().Get(common.RelayErrorCodeHeader))
+				assert.Contains(t, recorder.Body.String(), `"code":"request_body_too_large"`)
+			}
 			assert.Contains(t, recorder.Body.String(), `"message":"`+testCase.message)
 		})
 	}
@@ -2319,6 +2370,56 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 						})
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestCompressedRelayErrors(t *testing.T) {
+	require.NoError(t, appI18n.Init())
+	previous := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() { constant.MaxRequestBodyMB = previous })
+	engine := gin.New()
+	engine.Use(ErrorHeaders(), CORS(), RequestId(), DecompressRequestMiddleware())
+	engine.POST("/v1/images/generations", Distribute(), func(c *gin.Context) { t.Error("invalid request reached relay") })
+	for _, encoding := range []string{"gzip", "br", "zstd", "broken-gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			var buf bytes.Buffer
+			var writer io.WriteCloser
+			wantStatus, wantCode := 413, "request_body_too_large"
+			switch encoding {
+			case "gzip":
+				writer = gzip.NewWriter(&buf)
+			case "br":
+				writer = brotli.NewWriter(&buf)
+			case "zstd":
+				var err error
+				writer, err = zstd.NewWriter(&buf)
+				require.NoError(t, err)
+			default:
+				encoding = "gzip"
+				wantStatus, wantCode = 400, "invalid_request"
+				buf.WriteString("not gzip")
+			}
+			if writer != nil {
+				_, err := io.WriteString(writer, `{"model":"demo","prompt":"`+strings.Repeat("x", 1<<20)+`"}`)
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", &buf)
+			req.Header.Set("Content-Encoding", encoding)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://client.example")
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			require.Equal(t, wantStatus, w.Code, w.Body.String())
+			assert.Equal(t, "relay", w.Header().Get("X-Relay-Error-Source"))
+			assert.Equal(t, wantCode, w.Header().Get("X-Relay-Error-Code"))
+			assert.Contains(t, w.Body.String(), `"code":"`+wantCode+`"`)
+			exposed := strings.ToLower(w.Header().Get("Access-Control-Expose-Headers"))
+			for _, key := range []string{"x-relay-error-code", "x-relay-error-source", "x-oneapi-request-id"} {
+				assert.Contains(t, exposed, key)
 			}
 		})
 	}

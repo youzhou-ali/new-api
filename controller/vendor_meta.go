@@ -105,7 +105,7 @@ func vendorAPIError(c *gin.Context, err error) {
 		payload["code"] = "VENDOR_REFERENCED"
 		payload["reference_counts"] = references.Counts
 	}
-	c.JSON(status, payload)
+	common.ApiFailure(c, status, payload)
 }
 
 func PreviewVendorOperation(c *gin.Context) {

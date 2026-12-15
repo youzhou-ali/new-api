@@ -76,6 +76,7 @@ func RelayMidjourneyImage(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		common.MarkUpstreamError(c)
 		responseBody, _ := io.ReadAll(resp.Body)
 		c.JSON(resp.StatusCode, gin.H{
 			"error": string(responseBody),
@@ -230,7 +231,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
 	service.RequestPolicy(c).BeginAttempt(&model.Channel{Id: c.GetInt("channel_id")}, info.UsingGroup)
-	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
+	mjResp, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, mjResp, err)
 	if err != nil {
 		return &mjResp.Response
@@ -297,6 +298,11 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
+	if len(responseBody) == 0 && mjResp.StatusCode < 400 {
+		service.MarkUnknownError(c, "empty_response")
+	} else if mjResp.StatusCode >= 400 || midjResponse.Code != 1 {
+		common.MarkUpstreamError(c)
+	}
 	c.Writer.WriteHeader(mjResp.StatusCode)
 	respBody, err := common.Marshal(midjResponse)
 	if err != nil {
@@ -328,11 +334,16 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	fullRequestURL := fmt.Sprintf("%s%s", channel.GetBaseURL(), requestURL)
-	midjResponseWithStatus, _, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
+	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
+	if len(responseBody) == 0 && midjResponseWithStatus.StatusCode < 400 {
+		service.MarkUnknownError(c, "empty_response")
+	} else if midjResponseWithStatus.StatusCode >= 400 || (midjResponse.Code != 1 && midjResponse.Code != 21 && midjResponse.Code != 22) {
+		common.MarkUpstreamError(c)
+	}
 	c.Writer.WriteHeader(midjResponseWithStatus.StatusCode)
 	respBody, err := common.Marshal(midjResponse)
 	if err != nil {
@@ -688,6 +699,11 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	//for k, v := range resp.Header {
 	//	c.Writer.Header().Set(k, v[0])
 	//}
+	if len(responseBody) == 0 && midjResponseWithStatus.StatusCode < 400 {
+		service.MarkUnknownError(c, "empty_response")
+	} else if midjResponseWithStatus.StatusCode >= 400 || (midjResponse.Code != 1 && midjResponse.Code != 21 && midjResponse.Code != 22) {
+		common.MarkUpstreamError(c)
+	}
 	c.Writer.WriteHeader(midjResponseWithStatus.StatusCode)
 
 	_, err = io.Copy(c.Writer, bodyReader)

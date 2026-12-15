@@ -17,6 +17,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -52,10 +53,15 @@ func (e *taskMediaProxyError) Unwrap() error {
 // videoProxyError returns a standardized OpenAI-style error response.
 func videoProxyError(c *gin.Context, status int, errType, message string) {
 	c.Header("Cache-Control", "private, no-store")
+	code := ""
+	if status == http.StatusNotFound {
+		code = "task_not_found"
+	}
+	code = common.MarkLocalError(c, status, code)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"message": message,
-			"type":    errType,
+			"type":    errType, "code": code,
 		},
 	})
 }
@@ -281,6 +287,9 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 && !middleware.IsTaskArtifactAccess(c) {
+		common.MarkUpstreamError(c)
+	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
 		copyTaskMediaResponseHeaders(c.Writer.Header(), resp.Header)

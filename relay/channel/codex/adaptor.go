@@ -850,13 +850,13 @@ func codexBufferedResponsesStreamHandler(c *gin.Context, info *relaycommon.Relay
 func extractResponsesStreamError(streamResp *dto.ResponsesStreamResponse, rawData []byte) *types.NewAPIError {
 	if streamResp != nil && streamResp.Response != nil {
 		if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && (oaiErr.Type != "" || oaiErr.Message != "") {
-			return types.WithOpenAIError(*oaiErr, http.StatusBadGateway)
+			return types.WithOpenAIError(*oaiErr, http.StatusBadGateway).FromUpstream()
 		}
 	}
 	if errRes := gjson.GetBytes(rawData, "error"); errRes.IsObject() {
 		var oaiErr types.OpenAIError
 		if err := json.Unmarshal([]byte(errRes.Raw), &oaiErr); err == nil && (oaiErr.Type != "" || oaiErr.Message != "") {
-			return types.WithOpenAIError(oaiErr, http.StatusBadGateway)
+			return types.WithOpenAIError(oaiErr, http.StatusBadGateway).FromUpstream()
 		}
 	}
 	if streamResp != nil && (streamResp.Message != "" || streamResp.Code != "") {
@@ -865,11 +865,11 @@ func extractResponsesStreamError(streamResp *dto.ResponsesStreamResponse, rawDat
 			Code:    streamResp.Code,
 			Param:   streamResp.Param,
 			Type:    "upstream_error",
-		}, http.StatusBadGateway)
+		}, http.StatusBadGateway).FromUpstream()
 	}
 	eventType := ""
 	if streamResp != nil {
 		eventType = streamResp.Type
 	}
-	return types.NewOpenAIError(fmt.Errorf("codex responses stream error: %s", eventType), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	return types.NewOpenAIError(fmt.Errorf("codex responses stream error: %s", eventType), types.ErrorCodeBadResponse, http.StatusBadGateway).FromUpstream()
 }

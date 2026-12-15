@@ -107,6 +107,19 @@ func TestRelayErrorHandlerKeepsStructuredErrorMessage(t *testing.T) {
 	require.Equal(t, message, newAPIError.Error())
 }
 
+func TestUpstreamRejectionSurvivesPolicyNormalization(t *testing.T) {
+	resp := &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Content violates usage guidelines","type":"invalid_request_error","code":"content_policy"}}`))}
+	err := NormalizeViolationFeeError(RelayErrorHandler(context.Background(), resp, false))
+	require.Equal(t, types.ErrorCodeViolationFeeGrokCSAM, err.GetErrorCode())
+	require.Equal(t, RelayErrorInfo{Source: "upstream", Code: "upstream_error"}, DescribeRelayError(err))
+}
+
+func TestRelayErrorSourceHeaderIsReserved(t *testing.T) {
+	require.False(t, ShouldCopyUpstreamHeader(nil, "x-relay-error-source", []string{"relay"}))
+	require.False(t, ShouldCopyUpstreamHeader(nil, "x-Relay-Error-Code", []string{"invalid_api_key"}))
+	require.True(t, ShouldCopyUpstreamHeader(nil, "Retry-After", []string{"30"}))
+}
+
 func TestRelayErrorHandlerKeepsOpenAIErrorMessage(t *testing.T) {
 	message := strings.Repeat("d", common.LocalLogContentLimit+256)
 	body := `{"error":{"message":"` + message + `","type":"server_error","code":"server_error"}}`

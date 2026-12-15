@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"github.com/QuantumNous/new-api/common"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/service"
@@ -10,7 +11,7 @@ import (
 func GetRankings(c *gin.Context) {
 	result, err := service.GetRankingsSnapshot(c.DefaultQuery("period", "week"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})

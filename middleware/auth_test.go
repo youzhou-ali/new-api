@@ -110,7 +110,7 @@ func TestTokenAuthReadOnlyTranslatesErrors(t *testing.T) {
 		TokenAuthReadOnly()(c)
 		assert.True(t, c.IsAborted(), tc.acceptLanguage)
 		assert.Equal(t, http.StatusUnauthorized, recorder.Code, tc.acceptLanguage)
-		assert.JSONEq(t, `{"success":false,"message":"`+tc.want+`"}`, recorder.Body.String(), tc.acceptLanguage)
+		assert.JSONEq(t, `{"success":false,"code":"AUTH_UNAUTHORIZED","message":"`+tc.want+`"}`, recorder.Body.String(), tc.acceptLanguage)
 	}
 }
 
@@ -574,9 +574,9 @@ func TestTokenAuthDistinguishesExhaustedQuota(t *testing.T) {
 		{"exhausted", common.TokenStatusExhausted, 0, -1, http.StatusForbidden, "token_quota_exhausted"},
 		{"zero", common.TokenStatusEnabled, 0, -1, http.StatusForbidden, "token_quota_exhausted"},
 		{"negative", common.TokenStatusEnabled, -2, -1, http.StatusForbidden, "token_quota_exhausted"},
-		{"disabled", common.TokenStatusDisabled, 0, -1, http.StatusUnauthorized, ""},
-		{"expired-status", common.TokenStatusExpired, 0, -1, http.StatusUnauthorized, ""},
-		{"expired-time", common.TokenStatusEnabled, 0, time.Now().Add(-time.Hour).Unix(), http.StatusUnauthorized, ""},
+		{"disabled", common.TokenStatusDisabled, 0, -1, http.StatusUnauthorized, "invalid_api_key"},
+		{"expired-status", common.TokenStatusExpired, 0, -1, http.StatusUnauthorized, "invalid_api_key"},
+		{"expired-time", common.TokenStatusEnabled, 0, time.Now().Add(-time.Hour).Unix(), http.StatusUnauthorized, "invalid_api_key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := strings.ReplaceAll(tc.name, "-", "")
@@ -600,11 +600,12 @@ func TestTokenAuthDistinguishesExhaustedQuota(t *testing.T) {
 				} `json:"error"`
 			}
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
-			if tc.wantCode != "" {
-				assert.Equal(t, tc.wantCode, body.Error.Code)
+			assert.Equal(t, "relay", response.Header().Get("X-Relay-Error-Source"))
+			assert.Equal(t, tc.wantCode, body.Error.Code)
+			if tc.wantStatus == http.StatusForbidden {
 				assert.Equal(t, "token quota exhausted (request id: credits-auth)", body.Error.Message)
 			} else {
-				assert.NotEqual(t, "token_quota_exhausted", body.Error.Code)
+				assert.NotContains(t, body.Error.Message, "sk-"+key)
 			}
 		})
 	}

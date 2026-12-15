@@ -16,7 +16,72 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 )
+
+// RelayErrorInfo describes only the final attempt. Unknown includes
+// ambiguous transport errors and failures after a task might be accepted.
+type RelayErrorInfo struct {
+	Source string `json:"relay_source"`
+	Code   string `json:"relay_code"`
+}
+
+func describeFailure(status int, code string, upstream, accepted bool) RelayErrorInfo {
+	if upstream {
+		return RelayErrorInfo{Source: "upstream", Code: "upstream_error"}
+	}
+	source := "relay"
+	switch code {
+	case "image_generation_failed":
+		return RelayErrorInfo{Source: "unknown", Code: "task_failed"}
+	case "do_request_failed", "fail_to_fetch_task", "read_response_body_failed", "empty_response",
+		"bad_response", "bad_response_body", "bad_response_status_code", "aws_invoke_error",
+		"plugin_submit_response_invalid", "plugin_submit_response_failed", "task_timeout",
+		"request_cancelled", "task_insert_failed", "task_billing_settlement_failed", "task_submit_failed",
+		"copy_response_body_failed", "channel:response_time_exceeded":
+		source = "unknown"
+	}
+	if accepted {
+		source = "unknown"
+	}
+	return RelayErrorInfo{Source: source, Code: common.LocalErrorCode(status, code)}
+}
+
+func DescribeRelayError(err *types.NewAPIError) RelayErrorInfo {
+	return describeFailure(err.StatusCode, string(err.GetErrorCode()), err.UpstreamResponse, false)
+}
+
+func (info RelayErrorInfo) setHeaders(c *gin.Context) {
+	if !c.Writer.Written() {
+		c.Header(common.RelayErrorSourceHeader, info.Source)
+		c.Header(common.RelayErrorCodeHeader, info.Code)
+	}
+}
+
+// MarkUnknownError is for failures after a request may have taken effect.
+// They do not establish either a local rejection or a provider rejection.
+func MarkUnknownError(c *gin.Context, code string) {
+	RelayErrorInfo{Source: "unknown", Code: common.LocalErrorCode(http.StatusInternalServerError, code)}.setHeaders(c)
+}
+
+func MarkRelayError(c *gin.Context, err *types.NewAPIError) {
+	DescribeRelayError(err).setHeaders(c)
+}
+
+// Stream errors need in-band attribution once the headers are committed.
+type OpenAIStreamError struct {
+	types.OpenAIError
+	RelayErrorInfo
+}
+
+func StreamError(err *types.NewAPIError, upstreamURLs ...string) OpenAIStreamError {
+	detail := err.ToOpenAIError(upstreamURLs...)
+	info := DescribeRelayError(err)
+	if !err.UpstreamResponse {
+		detail.Code = info.Code
+	}
+	return OpenAIStreamError{detail, info}
+}
 
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
 	return &taskdto.MidjourneyResponse{
@@ -86,6 +151,7 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	defer func() { newApiErr.FromUpstream() }()
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -195,6 +261,18 @@ func TaskErrorWrapperLocal(err error, code string, statusCode int) *taskdto.Task
 	openaiErr := TaskErrorWrapper(err, code, statusCode)
 	openaiErr.LocalError = true
 	return openaiErr
+}
+
+// UpstreamTaskError is used only when a submission received a non-2xx
+// provider response. A missing response is a local transport error.
+func UpstreamTaskError(body []byte, status int, upstreamURLs ...string) *taskdto.TaskError {
+	e := TaskErrorWrapper(errors.New(string(body)), "fail_to_fetch_task", status, upstreamURLs...)
+	e.UpstreamResponse = true
+	return e
+}
+
+func MarkTaskError(c *gin.Context, err *taskdto.TaskError) {
+	describeFailure(err.StatusCode, err.Code, err.UpstreamResponse, err.NoRetry).setHeaders(c)
 }
 
 // TaskErrorWrapper masks the upstream addresses of the task channel in network

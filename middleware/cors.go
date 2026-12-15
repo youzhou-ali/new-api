@@ -9,6 +9,7 @@ import (
 func CORS() gin.HandlerFunc {
 	config := cors.DefaultConfig()
 	config.AllowAllOrigins = true
+	config.ExposeHeaders = []string{common.RelayErrorSourceHeader, common.RelayErrorCodeHeader, common.RequestIdKey}
 	config.AllowCredentials = true
 	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
 	config.AllowHeaders = []string{"*"}

@@ -556,6 +556,29 @@ func TestProxyTaskMediaForwardsRangeAndFiltersResponseHeaders(t *testing.T) {
 	assert.Empty(t, recorder.Header().Get("X-Provider-Secret"))
 }
 
+func TestTaskMediaUpstreamErrorKeepsOriginInDashboardAndAPI(t *testing.T) {
+	task := setupGenericTaskTest(t)
+	allowPrivateTaskMediaTest(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer upstream.Close()
+	for _, path := range []string{"/api/task/id/artifacts/video/content", "/v1/tasks/id/artifacts/video/content"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		err := proxyTaskMedia(c, task, &relaychannel.TaskContentRequest{URL: upstream.URL, Method: http.MethodGet})
+		require.Error(t, err)
+		writeTaskMediaProxyError(c, err)
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Equal(t, "upstream", w.Header().Get(common.RelayErrorSourceHeader))
+		assert.Equal(t, "upstream_error", w.Header().Get(common.RelayErrorCodeHeader))
+		assert.Equal(t, "30", w.Header().Get("Retry-After"))
+		assert.Contains(t, w.Body.String(), `"code":"artifact_upstream_busy"`)
+	}
+}
+
 func TestProxyTaskMediaPassesThroughUnsatisfiedRange(t *testing.T) {
 	task := setupGenericTaskTest(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -88,14 +88,17 @@ const (
 )
 
 type NewAPIError struct {
-	Err            error
-	RelayError     any
-	skipRetry      bool
-	recordErrorLog *bool
-	errorType      ErrorType
-	errorCode      ErrorCode
-	StatusCode     int
-	Metadata       json.RawMessage
+	// UpstreamResponse distinguishes an actual provider rejection from a locally
+	// constructed error using the same wire format. It follows the final attempt.
+	UpstreamResponse bool `json:"-"`
+	Err              error
+	RelayError       any
+	skipRetry        bool
+	recordErrorLog   *bool
+	errorType        ErrorType
+	errorCode        ErrorCode
+	StatusCode       int
+	Metadata         json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -242,6 +245,13 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 		result.Message = string(e.errorType)
 	}
 	return result
+}
+
+// FromUpstream marks an actual provider rejection, including inline errors
+// received on a successful HTTP transport. Local conversion failures omit it.
+func (e *NewAPIError) FromUpstream() *NewAPIError {
+	e.UpstreamResponse = true
+	return e
 }
 
 type NewAPIErrorOptions func(*NewAPIError)

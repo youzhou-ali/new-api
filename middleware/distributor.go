@@ -500,6 +500,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		contentType := c.ContentType()
 		if slices.Contains([]string{gin.MIMEPOSTForm, gin.MIMEMultipartPOSTForm}, contentType) {
 			req, err := getModelFromRequest(c)
+			if common.IsRequestBodyTooLargeError(err) {
+				return nil, false, err
+			}
 			if err == nil && req.Model != "" {
 				modelRequest.Model = req.Model
 			}
@@ -510,20 +513,19 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/speech") {
 
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "tts-1")
-		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
-			// 先尝试从请求读取
-			if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
+		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") || strings.HasPrefix(c.Request.URL.Path, "/v1/audio/transcriptions") {
+			req, err := getModelFromRequest(c)
+			if common.IsRequestBodyTooLargeError(err) {
+				return nil, false, err
 			}
-			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "whisper-1")
-			relayMode = relayconstant.RelayModeAudioTranslation
-		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/transcriptions") {
-			// 先尝试从请求读取
-			if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
+			if err == nil && req.Model != "" {
 				modelRequest.Model = req.Model
 			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "whisper-1")
 			relayMode = relayconstant.RelayModeAudioTranscription
+			if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
+				relayMode = relayconstant.RelayModeAudioTranslation
+			}
 		}
 		c.Set("relay_mode", relayMode)
 	}

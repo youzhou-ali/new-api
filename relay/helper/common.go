@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -300,16 +301,28 @@ func WssObject(c *gin.Context, ws *websocket.Conn, object any) error {
 	return ws.WriteMessage(1, jsonData)
 }
 
-func WssError(c *gin.Context, ws *websocket.Conn, openaiError types.OpenAIError) {
-	if ws == nil {
+// WriteStreamError emits an in-band failure after the first SSE event.
+func WriteStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	upstreamURLs := common.UpstreamAddresses(c)
+	if format == types.RelayFormatClaude {
+		detail := struct {
+			types.ClaudeError
+			service.RelayErrorInfo
+		}{apiError.ToClaudeError(upstreamURLs...), service.DescribeRelayError(apiError)}
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: detail})
 		return
 	}
-	errorObj := &dto.RealtimeEvent{
-		Type:    "error",
-		EventId: GetLocalRealtimeID(c),
-		Error:   &openaiError,
+	_ = ObjectData(c, gin.H{"error": service.StreamError(apiError, upstreamURLs...)})
+	Done(c)
+}
+
+func WssError(c *gin.Context, ws *websocket.Conn, err *types.NewAPIError) {
+	if ws != nil {
+		_ = WssObject(c, ws, gin.H{
+			"type": "error", "event_id": GetLocalRealtimeID(c),
+			"error": service.StreamError(err, common.UpstreamAddresses(c)...),
+		})
 	}
-	_ = WssObject(c, ws, errorObj)
 }
 
 func GetResponseID(c *gin.Context) string {

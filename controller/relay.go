@@ -88,7 +88,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
-			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
 			return
 		}
 		defer ws.Close()
@@ -96,13 +95,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			if !newAPIError.UpstreamResponse && common.IsRequestBodyTooLargeError(newAPIError) {
+				newAPIError.StatusCode = http.StatusRequestEntityTooLarge
+			}
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
-			upstreamURLs := common.UpstreamAddresses(c)
-			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
-				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				writeRelayStreamError(c, relayFormat, newAPIError)
+			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() {
+				if strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+					writeRelayStreamError(c, relayFormat, newAPIError)
+				}
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -110,16 +112,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, newAPIError)
 			case types.RelayFormatClaude:
+				service.MarkRelayError(c, newAPIError)
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": newAPIError.ToClaudeError(common.UpstreamAddresses(c)...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
-				})
+				respondOpenAIError(c, newAPIError)
 			}
 		}
 	}()
@@ -243,6 +244,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 }
 
+// Set attribution at the final write so a retry cannot leak the previous
+// attempt's error source into a successful response or a local rejection.
+func respondOpenAIError(c *gin.Context, apiErr *types.NewAPIError) {
+	service.MarkRelayError(c, apiErr)
+	detail := apiErr.ToOpenAIError(common.UpstreamAddresses(c)...)
+	if !apiErr.UpstreamResponse {
+		detail.Code = common.LocalErrorCode(apiErr.StatusCode, string(apiErr.GetErrorCode()))
+	}
+	c.JSON(apiErr.StatusCode, gin.H{"error": detail})
+}
+
 func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	// 心跳提交响应头后，最终错误继续通过同一个流返回。
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
@@ -251,13 +263,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
-	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
-		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
-		return
-	}
-	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	helper.Done(c)
+	helper.WriteStreamError(c, format, apiError)
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.
@@ -266,7 +272,12 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 func CountClaudeTokens(c *gin.Context) {
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		status := http.StatusBadRequest
+		if common.IsRequestBodyTooLargeError(err) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		common.MarkLocalError(c, status, "")
+		c.JSON(status, gin.H{
 			"type": "error",
 			"error": gin.H{
 				"type":    "invalid_request_error",
@@ -279,6 +290,7 @@ func CountClaudeTokens(c *gin.Context) {
 	info := relaycommon.GenRelayInfoClaude(c, request)
 	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
 	if err != nil {
+		common.MarkLocalError(c, http.StatusInternalServerError, "count_token_failed")
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"type": "error",
 			"error": gin.H{
@@ -347,6 +359,7 @@ func RelayMidjourney(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
 
 	if err != nil {
+		common.MarkLocalError(c, http.StatusInternalServerError, "gen_relay_info_failed")
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"description": fmt.Sprintf("failed to generate relay info: %s", err.Error()),
 			"type":        "upstream_error",
@@ -377,6 +390,28 @@ func RelayMidjourney(c *gin.Context) {
 			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
+		if c.Writer.Written() {
+			return
+		}
+		// Legacy numeric MJ codes are shared by multiple host conditions.
+		switch mjErr.Description {
+		case "quota_not_enough":
+			common.MarkLocalError(c, statusCode, "insufficient_user_quota")
+		case "task_no_found", "task_not_found":
+			common.MarkLocalError(c, statusCode, "task_not_found")
+		case "read_response_body_failed", "do_request_failed", "copy_response_body_failed":
+			service.MarkUnknownError(c, mjErr.Description)
+		case "insert_midjourney_task_failed":
+			service.MarkUnknownError(c, "task_insert_failed")
+		case "unmarshal_response_body_failed":
+			service.MarkUnknownError(c, "bad_response_body")
+		case "empty_response_body":
+			service.MarkUnknownError(c, "empty_response")
+		case "close_request_body_failed", "close_response_body_failed":
+			service.MarkUnknownError(c, "do_request_failed")
+		default:
+			common.MarkLocalError(c, statusCode, "")
+		}
 		c.JSON(statusCode, gin.H{
 			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
 			"type":        "upstream_error",
@@ -392,7 +427,7 @@ func RelayNotImplemented(c *gin.Context) {
 		Message: "API not implemented",
 		Type:    "new_api_error",
 		Param:   "",
-		Code:    "api_not_implemented",
+		Code:    common.MarkLocalError(c, http.StatusNotImplemented, "api_not_implemented"),
 	}
 	c.JSON(http.StatusNotImplemented, gin.H{
 		"error": err,
@@ -409,7 +444,7 @@ func RelayNotFound(c *gin.Context) {
 		Message: fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path),
 		Type:    "invalid_request_error",
 		Param:   "",
-		Code:    "",
+		Code:    common.MarkLocalError(c, http.StatusNotFound, "route_not_found"),
 	}
 	c.JSON(http.StatusNotFound, gin.H{
 		"error": err,
@@ -427,13 +462,7 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 	}
 	pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint)
 	if !ok || pinned.Plugin == nil || pinned.Generation == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": gin.H{
-				"message": "Task protocol request failed",
-				"type":    "new_api_error",
-				"code":    "task_protocol_error",
-			},
-		})
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
 	switch pinned.Protocol {
@@ -449,15 +478,15 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 func RelayTaskFetch(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{
+		respondTaskAPIError(c, &taskdto.TaskError{
 			Code:       "gen_relay_info_failed",
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
-		})
+		}, true)
 		return
 	}
 	if taskErr := relay.RelayTaskFetch(c, relayInfo.RelayMode); taskErr != nil {
-		respondTaskError(c, taskErr)
+		respondTaskAPIError(c, taskErr, true)
 	}
 }
 
@@ -643,6 +672,9 @@ func executeTaskSubmissionWith(
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError(common.LogText("reserve adjusted task billing error: %s", reserveErr.Error()))
 			taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
+			// The provider already accepted the submission. This is distinct
+			// from a pre-submission quota rejection.
+			taskErr.NoRetry = true
 			diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
 			return nil, taskErr
 		}
@@ -806,15 +838,68 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if middleware.RespondTaskPluginError(c, taskErr) {
 		return
 	}
-	respondTaskError(c, taskErr)
+	respondTaskAPIError(c, taskErr, true)
 }
 
-// respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
-func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+// Native plugin routes keep their renderers. Task and video clients also
+// receive their original top-level code, message and data.
+func respondTaskAPIError(c *gin.Context, taskErr *taskdto.TaskError, keepTaskFields bool) {
+	if c.Writer.Written() {
+		return
 	}
-	c.JSON(taskErr.StatusCode, taskErr)
+	status := taskErr.StatusCode
+	if status < 400 || status > 599 {
+		status = http.StatusInternalServerError
+	}
+	detail := types.OpenAIError{Message: taskErr.Message, Code: taskErr.Code, Type: string(types.ErrorTypeNewAPIError)}
+	service.MarkTaskError(c, taskErr)
+	if taskErr.UpstreamResponse {
+		detail.Type = "upstream_error"
+		if status < 500 {
+			detail.Type = "invalid_request_error"
+		}
+		var body struct {
+			dto.GeneralErrorResponse
+			Code any `json:"code"`
+		}
+		detail.Message = "Upstream request failed"
+		if common.UnmarshalJsonStr(taskErr.Message, &body) == nil {
+			if upstream := body.TryToOpenAIError(); upstream != nil {
+				detail = *upstream
+			} else if message := strings.TrimSpace(body.ToMessage()); message != "" {
+				detail.Message = message
+				switch code := body.Code.(type) {
+				case string:
+					if strings.TrimSpace(code) != "" {
+						detail.Code = code
+					}
+				case float64:
+					detail.Code = code
+				}
+			}
+		}
+	} else {
+		detail.Code = common.LocalErrorCode(status, taskErr.Code)
+		if id := c.GetString(common.RequestIdKey); id != "" {
+			detail.Message = common.MessageWithRequestId(detail.Message, id)
+		}
+	}
+	detail.Message = common.MaskSensitiveInfo(detail.Message, common.UpstreamAddresses(c)...)
+	response := gin.H{"error": detail}
+	if keepTaskFields {
+		response["code"] = taskErr.Code
+		// Keep the legacy message field without copying a raw provider
+		// envelope (which may include diagnostics or credentials).
+		response["message"] = common.MaskSensitiveInfo(taskErr.Message, common.UpstreamAddresses(c)...)
+		if taskErr.UpstreamResponse {
+			response["message"] = detail.Message
+		}
+		response["data"] = taskErr.Data
+		if status == http.StatusTooManyRequests {
+			response["message"] = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+		}
+	}
+	c.JSON(status, response)
 }
 
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.

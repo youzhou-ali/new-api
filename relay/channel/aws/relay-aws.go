@@ -29,17 +29,6 @@ import (
 	"github.com/aws/smithy-go/auth/bearer"
 )
 
-// getAwsErrorStatusCode extracts HTTP status code from AWS SDK error
-func getAwsErrorStatusCode(err error) int {
-	// Check for HTTP response error which contains status code
-	var httpErr interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpErr) {
-		return httpErr.HTTPStatusCode()
-	}
-	// Default to 500 if we can't determine the status code
-	return http.StatusInternalServerError
-}
-
 func newAwsInvokeContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if common.RelayTimeout <= 0 {
 		return context.WithCancel(parent)
@@ -52,12 +41,14 @@ func newAwsInvokeError(requestContext context.Context, err error, operation stri
 	if requestContext.Err() != nil {
 		options = append(options, types.ErrOptionWithSkipRetry())
 	}
-	return types.NewOpenAIError(
-		errors.Wrap(err, operation),
-		types.ErrorCodeAwsInvokeError,
-		getAwsErrorStatusCode(err),
-		options...,
-	)
+	// An SDK timeout can have the same fallback status as a real HTTP 500.
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		if status := httpErr.HTTPStatusCode(); status >= 400 && status <= 599 {
+			return types.NewOpenAIError(errors.Wrap(err, operation), types.ErrorCodeAwsInvokeError, status, options...).FromUpstream()
+		}
+	}
+	return types.NewOpenAIError(errors.Wrap(err, operation), types.ErrorCodeAwsInvokeError, http.StatusInternalServerError, options...)
 }
 
 func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {

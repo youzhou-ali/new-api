@@ -252,6 +252,22 @@ func TestNewAwsInvokeContextInheritsParent(t *testing.T) {
 	}
 }
 
+type awsRejection struct{ status int }
+
+func (e awsRejection) Error() string       { return http.StatusText(e.status) }
+func (e awsRejection) HTTPStatusCode() int { return e.status }
+
+func TestAWSHTTPRejectionVersusTransportFailure(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		err := newAwsInvokeError(context.Background(), fmt.Errorf("wrapped: %w", awsRejection{status}), "InvokeModel")
+		assert.Equal(t, status, err.StatusCode)
+		assert.True(t, err.UpstreamResponse)
+	}
+	timeout := newAwsInvokeError(context.Background(), context.DeadlineExceeded, "InvokeModel")
+	assert.Equal(t, http.StatusInternalServerError, timeout.StatusCode)
+	assert.False(t, timeout.UpstreamResponse)
+}
+
 func TestNewAwsInvokeErrorSkipsRetryOnlyForClientCancellation(t *testing.T) {
 	canceledContext, cancel := context.WithCancel(context.Background())
 	cancel()

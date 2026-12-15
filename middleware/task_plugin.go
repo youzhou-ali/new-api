@@ -617,7 +617,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 					pinned.Generation.Number,
 					pinned.Plugin.Meta.Key),
 			)
-			status := http.StatusBadRequest
+			status := invalidRequestStatus(err)
 			if errors.Is(err, errTaskPluginUnsupportedMediaType) {
 				status = http.StatusUnsupportedMediaType
 			}
@@ -981,7 +981,7 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 				return requestContext, copyErr
 			}
 			if written > int64(fileLimitMB)<<20 {
-				return requestContext, fmt.Errorf("multipart file exceeds %d MB", fileLimitMB)
+				return requestContext, fmt.Errorf("%w: multipart file exceeds %d MB", common.ErrRequestBodyTooLarge, fileLimitMB)
 			}
 		}
 		form, parseErr := common.ParseMultipartFormReusable(c)
@@ -1028,7 +1028,7 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 					return requestContext, fmt.Errorf("nested multipart is not supported")
 				}
 				if header.Size < 0 || header.Size > int64(fileLimitMB)<<20 {
-					return requestContext, fmt.Errorf("multipart file exceeds %d MB", fileLimitMB)
+					return requestContext, fmt.Errorf("%w: multipart file exceeds %d MB", common.ErrRequestBodyTooLarge, fileLimitMB)
 				}
 				ref := pluginruntime.FileReference(field, index)
 				files = append(files, map[string]any{"ref": ref, "field": field, "filename": header.Filename, "mimeType": header.Header.Get("Content-Type"), "size": header.Size})
@@ -1314,6 +1314,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		return false
 	}
 	sanitized := sanitizedTaskPluginError(taskErr.StatusCode, taskErr.Message)
+	service.MarkTaskError(c, taskErr)
 	requestID := c.GetString(common.RequestIdKey)
 	hasRenderer, err := pinned.Plugin.Engine.HasCallablePath(c.Request.Context(), "native", "error")
 	requestValue, exists := c.Get(pluginruntime.ContextKeyRouteRequest)
@@ -1378,6 +1379,7 @@ func abortTaskPluginRouteErrorDetail(c *gin.Context, status int, detail string) 
 	if requestID := c.GetString(common.RequestIdKey); requestID != "" {
 		message = common.MessageWithRequestId(taskErr.Message, requestID)
 	}
+	common.MarkLocalError(c, taskErr.HTTPStatus, taskErr.Code)
 	c.JSON(taskErr.HTTPStatus, &dto.TaskError{
 		Code:       taskErr.Code,
 		Message:    message,
@@ -1396,6 +1398,10 @@ func sanitizedTaskPluginError(status int, detail string) dto.TaskPluginError {
 		taskErr = dto.TaskPluginError{Code: "permission_denied", Message: "Access denied", HTTPStatus: status}
 	case http.StatusNotFound:
 		taskErr = dto.TaskPluginError{Code: "task_not_found", Message: "Task not found", HTTPStatus: status}
+	case http.StatusRequestEntityTooLarge:
+		taskErr = dto.TaskPluginError{Code: "request_body_too_large", Message: "Request body too large", HTTPStatus: status}
+	case http.StatusUnsupportedMediaType:
+		taskErr = dto.TaskPluginError{Code: "unsupported_media_type", Message: "Unsupported media type", HTTPStatus: status}
 	case http.StatusConflict:
 		taskErr = dto.TaskPluginError{Code: "request_conflict", Message: "Request conflict", HTTPStatus: status}
 	case http.StatusTooManyRequests:
@@ -1468,13 +1474,18 @@ func logTaskPluginChannelDecision(c *gin.Context, channel *model.Channel, modelN
 	)
 }
 
+func abortTaskPluginRequest(c *gin.Context, status int, message string) {
+	code := common.MarkLocalError(c, status, "")
+	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"message": message, "type": "invalid_request_error", "code": code}})
+}
+
 func PrepareTaskPluginSubmit() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		pluginKey := strings.TrimSpace(c.Param("key"))
 		generation := pluginruntime.DefaultRegistry.Generation()
 		plugin, ok := generation.Get(pluginKey)
 		if !ok {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "task plugin not found", "type": "invalid_request_error"}})
+			abortTaskPluginRequest(c, http.StatusBadRequest, "task plugin not found")
 			return
 		}
 		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{
@@ -1490,12 +1501,12 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 		)
 		var requestBody map[string]any
 		if err := common.UnmarshalBodyReusable(c, &requestBody); err != nil {
-			c.AbortWithStatusJSON(invalidRequestStatus(err), gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+			abortTaskPluginRequest(c, invalidRequestStatus(err), err.Error())
 			return
 		}
 		modelName, _ := requestBody["model"].(string)
 		if strings.TrimSpace(modelName) == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "model is required", "type": "invalid_request_error"}})
+			abortTaskPluginRequest(c, http.StatusBadRequest, "model is required")
 			return
 		}
 		exactOwned := slices.Contains(plugin.Meta.Models, modelName)
@@ -1512,7 +1523,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 			}
 			if folded != "" {
 				if rewriteErr := rewriteTaskPluginJSONModel(c, folded); rewriteErr != nil {
-					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": rewriteErr.Error(), "type": "invalid_request_error"}})
+					abortTaskPluginRequest(c, http.StatusBadRequest, rewriteErr.Error())
 					return
 				}
 				requestBody["model"] = folded
@@ -1528,7 +1539,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 				raw, err = storage.Bytes()
 			}
 			if err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+				abortTaskPluginRequest(c, http.StatusBadRequest, err.Error())
 				return
 			}
 			c.Set(pluginruntime.ContextKeyRequestBodyText, json.RawMessage(raw))

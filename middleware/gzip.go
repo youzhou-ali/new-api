@@ -46,7 +46,7 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 			gzipReader, err := gzip.NewReader(origBody)
 			if err != nil {
 				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
+				abortWithOpenAiMessage(c, http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
 				return
 			}
 			// Replace the request body with the decompressed data, and enforce a max size (post-decompression).
@@ -71,7 +71,7 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 			reader, err := zstd.NewReader(origBody)
 			if err != nil {
 				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
+				abortWithOpenAiMessage(c, http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
 				return
 			}
 			c.Request.Body = wrapMaxBytes(&readCloser{

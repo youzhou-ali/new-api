@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -223,6 +224,7 @@ func IsTaskArtifactAccess(c *gin.Context) bool {
 
 func writeTaskArtifactAccessNotFound(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	common.MarkLocalError(c, http.StatusNotFound, "artifact_not_found")
 	c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 		"error": gin.H{
 			"message": "Task or artifact not found",
@@ -235,6 +237,7 @@ func writeTaskArtifactAccessNotFound(c *gin.Context) {
 func writeTaskArtifactAccessLimited(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	c.Header("Retry-After", "60")
+	common.MarkLocalError(c, http.StatusTooManyRequests, "artifact_access_limited")
 	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 		"error": gin.H{
 			"message": "Artifact access limit exceeded",

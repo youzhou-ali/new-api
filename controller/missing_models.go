@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"github.com/QuantumNous/new-api/common"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/model"
@@ -14,7 +15,7 @@ import (
 func GetMissingModels(c *gin.Context) {
 	missing, err := model.GetMissingModels()
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})

@@ -239,9 +239,9 @@ func ListModels(c *gin.Context, modelType int) {
 	userModelNames := make([]string, 0)
 	groups, err := getModelListGroups(c)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
-			"message": "get user group failed",
+			"message": "get user group failed", "code": "query_data_error",
 		})
 		return
 	}
@@ -373,7 +373,7 @@ func RetrieveModel(c *gin.Context, modelType int) {
 			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
 			Type:    "invalid_request_error",
 			Param:   "model",
-			Code:    "model_not_found",
+			Code:    common.MarkLocalError(c, http.StatusOK, "model_not_found"),
 		}
 		c.JSON(200, gin.H{
 			"error": openAIError,

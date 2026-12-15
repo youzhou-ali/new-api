@@ -357,6 +357,7 @@ func pluginRouteRecovery() gin.HandlerFunc {
 					"error": gin.H{
 						"message": "internal plugin route error",
 						"type":    "plugin_route_error",
+						"code":    common.MarkLocalError(c, http.StatusInternalServerError, "plugin_route_error"),
 					},
 				})
 			}

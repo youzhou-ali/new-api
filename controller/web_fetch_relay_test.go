@@ -415,7 +415,7 @@ func TestWebFetchRelayRejectsInvalidRequests(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, contentType, code, message string
 	}{
-		{"model", `{"model":"brave-search","url":"https://example.com"}`, "application/json", "", "model must be web-fetch"},
+		{"model", `{"model":"brave-search","url":"https://example.com"}`, "application/json", "invalid_request", "model must be web-fetch"},
 		{"unknown field", fmt.Sprintf(`{"model":"web-fetch","url":%q,"headers":{}}`, server.URL), "application/json", "invalid_request", "Unsupported web fetch field"},
 		{"empty URL", `{"model":"web-fetch","url":""}`, "application/json", "invalid_request", "url is required"},
 		{"invalid URL", `{"model":"web-fetch","url":"ftp://example.com/"}`, "application/json", "invalid_url", "Invalid URL"},

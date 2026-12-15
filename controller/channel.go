@@ -745,7 +745,7 @@ func AddChannel(c *gin.Context) {
 	if addChannelRequest.Channel != nil &&
 		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
 		})
@@ -1109,7 +1109,7 @@ func UpdateChannel(c *gin.Context) {
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
 		})
@@ -1147,7 +1147,7 @@ func UpdateChannel(c *gin.Context) {
 	if settingProvided &&
 		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
+		common.ApiFailure(c, http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
 		})
@@ -1451,7 +1451,7 @@ func FetchModels(c *gin.Context) {
 	var req fetchModelsRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request",
 		})
@@ -1531,7 +1531,7 @@ func GetTagModels(c *gin.Context) {
 
 	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		common.ApiFailure(c, http.StatusInternalServerError, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})
@@ -1569,7 +1569,7 @@ func GetTagModels(c *gin.Context) {
 func CopyChannel(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid id"})
+		common.ApiFailure(c, http.StatusOK, gin.H{"success": false, "message": "invalid id"})
 		return
 	}
 
@@ -1590,7 +1590,7 @@ func CopyChannel(c *gin.Context) {
 	}
 	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
+		common.ApiFailure(c, http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
 	}
 
@@ -1608,7 +1608,7 @@ func CopyChannel(c *gin.Context) {
 
 	if err := clone.ValidateSettings(); err != nil {
 		common.SysError(common.LogText("failed to validate cloned channel: %s", err.Error()))
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "Failed to copy channel: invalid channel settings"})
+		common.ApiFailure(c, http.StatusOK, gin.H{"success": false, "message": "Failed to copy channel: invalid channel settings"})
 		return
 	}
 
@@ -2101,7 +2101,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request parameters",
 		})
@@ -2109,7 +2109,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	if req.ChannelID == 0 || req.ModelName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Channel ID and model name are required",
 		})
@@ -2119,7 +2119,7 @@ func OllamaPullModel(c *gin.Context) {
 	// 获取渠道信息
 	channel, err := model.GetChannelById(req.ChannelID, true)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
+		common.ApiFailure(c, http.StatusNotFound, gin.H{
 			"success": false,
 			"message": "Channel not found",
 		})
@@ -2128,7 +2128,7 @@ func OllamaPullModel(c *gin.Context) {
 
 	// 检查是否是 Ollama 渠道
 	if channel.Type != constant.ChannelTypeOllama {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})
@@ -2143,7 +2143,7 @@ func OllamaPullModel(c *gin.Context) {
 	key := strings.Split(channel.Key, "\n")[0]
 	err = ollama.PullOllamaModel(baseURL, key, req.ModelName)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		common.ApiFailure(c, http.StatusInternalServerError, gin.H{
 			"success": false,
 			"message": fmt.Sprintf("Failed to pull model: %s", err.Error()),
 		})
@@ -2164,7 +2164,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request parameters",
 		})
@@ -2172,7 +2172,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	if req.ChannelID == 0 || req.ModelName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Channel ID and model name are required",
 		})
@@ -2182,7 +2182,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	// 获取渠道信息
 	channel, err := model.GetChannelById(req.ChannelID, true)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
+		common.ApiFailure(c, http.StatusNotFound, gin.H{
 			"success": false,
 			"message": "Channel not found",
 		})
@@ -2191,7 +2191,7 @@ func OllamaPullModelStream(c *gin.Context) {
 
 	// 检查是否是 Ollama 渠道
 	if channel.Type != constant.ChannelTypeOllama {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})
@@ -2246,7 +2246,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request parameters",
 		})
@@ -2254,7 +2254,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	if req.ChannelID == 0 || req.ModelName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Channel ID and model name are required",
 		})
@@ -2264,7 +2264,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	// 获取渠道信息
 	channel, err := model.GetChannelById(req.ChannelID, true)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
+		common.ApiFailure(c, http.StatusNotFound, gin.H{
 			"success": false,
 			"message": "Channel not found",
 		})
@@ -2273,7 +2273,7 @@ func OllamaDeleteModel(c *gin.Context) {
 
 	// 检查是否是 Ollama 渠道
 	if channel.Type != constant.ChannelTypeOllama {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})
@@ -2288,7 +2288,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	key := strings.Split(channel.Key, "\n")[0]
 	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		common.ApiFailure(c, http.StatusInternalServerError, gin.H{
 			"success": false,
 			"message": fmt.Sprintf("Failed to delete model: %s", err.Error()),
 		})
@@ -2305,7 +2305,7 @@ func OllamaDeleteModel(c *gin.Context) {
 func OllamaVersion(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid channel id",
 		})
@@ -2314,7 +2314,7 @@ func OllamaVersion(c *gin.Context) {
 
 	channel, err := model.GetChannelById(id, true)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
+		common.ApiFailure(c, http.StatusNotFound, gin.H{
 			"success": false,
 			"message": "Channel not found",
 		})
@@ -2322,7 +2322,7 @@ func OllamaVersion(c *gin.Context) {
 	}
 
 	if channel.Type != constant.ChannelTypeOllama {
-		c.JSON(http.StatusBadRequest, gin.H{
+		common.ApiFailure(c, http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})

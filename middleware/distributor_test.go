@@ -260,6 +260,7 @@ func TestDistributeHidesTaskPluginDetailsButLogsDiagnostics(t *testing.T) {
 				router.ServeHTTP(recorder, request)
 
 				require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+				assert.Equal(t, "relay", recorder.Header().Get("X-Relay-Error-Source"))
 				requestID := recorder.Header().Get(common.RequestIdKey)
 				require.NotEmpty(t, requestID)
 				assert.JSONEq(t, fmt.Sprintf(`{"error":{"message":%q,"type":"new_api_error","code":"model_not_found"}}`,
