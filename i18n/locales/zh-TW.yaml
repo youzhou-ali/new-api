@@ -93,6 +93,12 @@ channel.upstream_update_removed_models: "刪除模型範例（顯示 {{.Shown}}/
 channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{.Total}}）：{{.Ids}}"
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
+# Doubao speech catalog
+speakers.invalid_request: "請用 JSON 提交，model 為 seed-tts-2.0，gender 可選 male 或 female，page ≥ 1，limit 為 1–100"
+speakers.not_configured: "中轉站未設定音色查詢憑證"
+speakers.timeout: "音色查詢逾時"
+speakers.upstream_failed: "取得上游音色清單失敗"
+
 # Unified web search
 search.json_required: "搜尋請求需要 application/json"
 search.unsupported_field: "不支援的搜尋欄位：{{.Field}}"

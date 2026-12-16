@@ -152,6 +152,31 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 	}
 }
 
+func TestDoubaoSpeechAcceptsCatalogVoiceIDs(t *testing.T) {
+	source, err := Source("doubao-speech")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao-speech"})
+	require.NoError(t, err)
+	const voice = "en_female_authoritative-british_uranus_bigtts"
+	for _, id := range []string{voice, "invalid/voice", strings.Repeat("v", 101)} {
+		value, err := plugin.Engine.CallPath(t.Context(), "native", []string{"speak"}, map[string]any{
+			"body": map[string]any{"kind": "json", "value": map[string]any{
+				"model": "seed-tts-2.0", "input": "Hello", "voice": id,
+			}},
+		})
+		if id != voice {
+			require.ErrorContains(t, err, "invalid voice ID")
+			continue
+		}
+		require.NoError(t, err)
+		raw, err := common.Marshal(value)
+		require.NoError(t, err)
+		var decoded struct{ RequestBody struct{ Speaker string } }
+		require.NoError(t, common.Unmarshal(raw, &decoded))
+		assert.Equal(t, voice, decoded.RequestBody.Speaker)
+	}
+}
+
 func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range responsesPluginKeys {

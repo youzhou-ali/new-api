@@ -92,6 +92,12 @@ channel.upstream_update_removed_models: "Removed model examples (showing {{.Show
 channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}/{{.Total}}): {{.Ids}}"
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
+# Doubao speech catalog
+speakers.invalid_request: "Use JSON with model seed-tts-2.0, optional gender male or female, page ≥ 1 and limit 1–100"
+speakers.not_configured: "The speaker catalog is not configured"
+speakers.timeout: "The speaker catalog request timed out"
+speakers.upstream_failed: "Could not retrieve the speaker catalog"
+
 # Unified web search
 search.json_required: "Search requires application/json"
 search.unsupported_field: "Unsupported search field: {{.Field}}"

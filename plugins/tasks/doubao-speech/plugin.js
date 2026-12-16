@@ -12,7 +12,7 @@ export const meta = {
     en: "Synthesize speech and transcribe recordings with Doubao Speech 2.0",
     zh: "使用豆包语音 2.0 合成语音和转写录音文件",
   },
-  version: "1.1.1",
+  version: "1.1.2",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
@@ -52,7 +52,7 @@ export const native = {
       throw new Error("input must contain 1 to 1000 characters");
     }
     const speaker = body.voice === undefined ? DEFAULT_VOICE : body.voice;
-    if (typeof speaker !== "string" || !/^[A-Za-z0-9_]{1,100}$/.test(speaker)) throw new Error("invalid voice ID");
+    if (typeof speaker !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(speaker)) throw new Error("invalid voice ID");
     const speechRate = body.speech_rate === undefined ? 0 : body.speech_rate;
     if (!Number.isInteger(speechRate) || speechRate < -50 || speechRate > 100) throw new Error("speech_rate must be an integer from -50 to 100");
     return { kind: "submit", model: TTS, action: "synthesize_speech", requestBody: { text, speaker, speechRate } };

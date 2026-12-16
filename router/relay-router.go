@@ -62,6 +62,9 @@ func SetRelayRouter(router *gin.Engine) {
 		})
 	}
 
+	router.POST("/doubao/api/v3/tts/speakers", middleware.RouteTag("relay"), middleware.TokenAuth(),
+		middleware.SystemPerformanceCheck(), middleware.ModelRequestRateLimit(), controller.DoubaoSpeakers())
+
 	playgroundRouter := router.Group("/pg")
 	playgroundRouter.Use(middleware.RouteTag("relay"))
 	playgroundRouter.Use(middleware.SystemPerformanceCheck())

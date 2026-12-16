@@ -18,6 +18,14 @@ ops/cube-relay/deploy.sh <版本>
 
 脚本在 Mac 下载镜像，上传 ECS 后校验 SHA-256，再导入并删除临时包。`--load-only` 仅导入。正常升级先做逻辑备份，再更换中转容器。健康检查失败只换回前一版镜像。避免并行部署，连接中断时可用 `journalctl -u cube-relay-update` 查结果。
 
+### 豆包音色目录
+
+`deploy.sh` 只传镜像。首次启用音色查询时，先核对主机 `/opt/cube-relay/docker-compose.yml` 和待发版本的差异，合入 `relay` 的两个环境变量。在主机受保护的 `.env` 中设置 `VOLCENGINE_SPEECH_ACCESS_KEY_ID` 和 `VOLCENGINE_SPEECH_SECRET_ACCESS_KEY`，文件权限为 `0600`。只授予所需的火山 `ListSpeakers` 查询权限。执行 `docker compose config --quiet` 后再按上文部署。不要打印展开后的配置。
+
+升级后用有 `seed-tts-2.0` 权限的限额 Key 实测[查询朗读音色](../../docs/audio-api.md#查询朗读音色)，确认返回在线音色，查询前后额度一致。健康检查不验证火山凭证。缺少凭证时该接口返回 503，合成继续使用渠道 Key。
+
+单独轮换凭证时更新 `.env`，执行 `docker compose config --quiet` 和 `docker compose up -d --no-deps --pull never --wait relay`，再复测查询。仅执行 `restart` 不会重新加载环境变量。
+
 ## 备份与恢复
 
 主机时间每天 03:00 定时执行 `./backup.sh`，在 `backups/` 保留 7 天的 SQL 文件。按需运行的 MySQL 8.0.36 客户端只导出中转库的结构和数据。恢复时要执行完整文件，包含 mysqldump 结束注释后的事务，用于精确恢复已结算任务中的 JSON 计费小数。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。另行核实 RDS 的自动备份和日志保留策略。

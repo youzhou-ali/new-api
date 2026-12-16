@@ -49,6 +49,11 @@ const (
 	MsgRelayRetryNoAvailableChannel      = "relay.retry_no_available_channel"
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"
 
+	MsgSpeakersInvalidRequest = "speakers.invalid_request"
+	MsgSpeakersNotConfigured  = "speakers.not_configured"
+	MsgSpeakersTimeout        = "speakers.timeout"
+	MsgSpeakersUpstreamFailed = "speakers.upstream_failed"
+
 	MsgSearchJSONRequired         = "search.json_required"
 	MsgSearchUnsupportedField     = "search.unsupported_field"
 	MsgSearchInvalidModel         = "search.invalid_model"

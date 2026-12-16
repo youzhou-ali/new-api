@@ -1,12 +1,17 @@
 package router
 
 import (
+	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -307,4 +312,191 @@ func TestRelayFallbackHeadersAndRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+type speakerTransport func(*http.Request) (*http.Response, error)
+
+func (f speakerTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDoubaoSpeakers(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "speaker-user", Group: "default", Status: common.UserStatusEnabled, Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	tokens := []model.Token{
+		{UserId: user.Id, Key: "speakerkey", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "seed-tts-2.0"},
+		{UserId: user.Id, Key: "restricted", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "seed-audio-1.0"},
+		{UserId: user.Id, Key: "expired", RemainQuota: 20, ExpiredTime: 1},
+		{UserId: user.Id, Key: "disabled", RemainQuota: 20, Status: common.TokenStatusDisabled},
+		{UserId: user.Id, Key: "empty"},
+	}
+	require.NoError(t, model.DB.Create(&tokens).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "speaker-test", Status: common.ChannelStatusEnabled, Key: "unused"}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	ability := model.Ability{Group: "default", Model: "seed-tts-2.0", ChannelId: channel.Id, Enabled: true}
+	require.NoError(t, model.DB.Create(&ability).Error)
+
+	const path = "/doubao/api/v3/tts/speakers"
+	const list = `{"model":"seed-tts-2.0"}`
+	request := func(engine *gin.Engine, key, body string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer sk-"+key)
+		}
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		require.Equal(t, status, resp.Code, resp.Body.String())
+		if status == http.StatusBadGateway || status == http.StatusGatewayTimeout {
+			assert.Equal(t, "upstream", resp.Header().Get(common.RelayErrorSourceHeader))
+		}
+		return resp.Body.String()
+	}
+	t.Setenv("VOLCENGINE_SPEECH_ACCESS_KEY_ID", "")
+	t.Setenv("VOLCENGINE_SPEECH_SECRET_ACCESS_KEY", "")
+	unconfigured := gin.New()
+	SetRelayRouter(unconfigured)
+	assert.Contains(t, request(unconfigured, "speakerkey", list, 503), "speakers_not_configured")
+
+	t.Setenv("VOLCENGINE_SPEECH_ACCESS_KEY_ID", "exampleAK")
+	t.Setenv("VOLCENGINE_SPEECH_SECRET_ACCESS_KEY", "exampleSK")
+	engine := gin.New()
+	SetRelayRouter(engine)
+	const page1 = `{"Result":{"Total":4,"Speakers":[
+		{"Status":"online","VoiceType":"zh_female_vv_uranus_bigtts","ResourceID":"seed-tts-2.0","Name":"Vivi","Gender":"女","Languages":[{"Language":"zh-cn"}]},
+		{"Status":"offline","VoiceType":"offline","ResourceID":"seed-tts-2.0"},
+		{"Status":"online","VoiceType":"old","ResourceID":"seed-tts-1.0","Name":"Old"}]}}`
+	const page2 = `{"Result":{"Total":4,"Speakers":[
+		{"Status":"online","VoiceType":"ad-Voice","ResourceID":"seed-tts-2.0","Name":"广告解说","Gender":"男","Age":"青年","Description":"旁白",
+		"Languages":[{"Language":"zh-CN","Text":"sample"}],"Emotions":[{"Label":"开心","Value":"happy"}],
+		"Categories":[{"Categories":["视频","口播"]}],"NormalLabels":["热门"],"SpecialLabels":["剪映同款"],"TrialURL":"https://example.org/sample.mp3"}]}}`
+	pages := []int{}
+	secondPage := `{"ResponseMetadata":{"Error":{"Code":"InvalidCredential","Message":"private diagnostic"}}}`
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = speakerTransport(func(r *http.Request) (*http.Response, error) {
+		assert.Equal(t, "https://open.volcengineapi.com/?Action=ListSpeakers&Version=2025-05-20", r.URL.String())
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Empty(t, r.Header.Get("X-Api-Key"))
+		assert.Regexp(t, `^HMAC-SHA256 Credential=exampleAK/[0-9]{8}/cn-beijing/speech_saas_prod/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=[a-f0-9]{64}$`, r.Header.Get("Authorization"))
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), r.Header.Get("X-Content-Sha256"))
+		var input struct{ Page int }
+		assert.NoError(t, common.Unmarshal(raw, &input))
+		assert.JSONEq(t, fmt.Sprintf(`{"ResourceIDs":["seed-tts-2.0"],"Page":%d,"Limit":100}`, input.Page), string(raw))
+		pages = append(pages, input.Page)
+		payload := page1
+		if input.Page == 2 {
+			payload = secondPage
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
+	})
+
+	for _, bad := range []string{
+		`{}`, `{"model":"seed-tts-1.0"}`, `{"model":"seed-tts-2.0","limit":101}`,
+		`{"model":"seed-tts-2.0","page":0}`, `{"model":"seed-tts-2.0","gender":"invalid"}`, list + list,
+	} {
+		request(engine, "speakerkey", bad, 400)
+	}
+	request(engine, "speakerkey", strings.Repeat(" ", 8193), 413)
+	request(engine, "restricted", list, 403)
+	assert.Empty(t, pages)
+	failure := request(engine, "speakerkey", list, 502)
+	assert.Contains(t, failure, "speakers_upstream_failed")
+	assert.NotContains(t, failure, "private diagnostic")
+
+	request(engine, "speakerkey", list, 502)
+	assert.Equal(t, []int{1, 2}, pages, "failed refresh must back off")
+	for _, broken := range []string{
+		strings.Replace(page2, `"Total":4`, `"Total":5`, 1),
+		strings.Replace(page2, "ad-Voice", "zh_female_vv_uranus_bigtts", 1),
+	} {
+		secondPage = broken
+		restarted := gin.New()
+		SetRelayRouter(restarted)
+		request(restarted, "speakerkey", list, 502)
+	}
+	pages = nil
+	secondPage = page2
+	engine = gin.New()
+	SetRelayRouter(engine)
+	body := request(engine, "speakerkey", `{"model":"seed-tts-2.0","gender":"male","keyword":"口播","language":"zh-CN"}`, 200)
+	assert.JSONEq(t, `{"model":"seed-tts-2.0","total":1,"page":1,"limit":20,"speakers":[{
+		"voice":"ad-Voice","name":"广告解说","gender":"male","age":"青年","description":"旁白",
+		"categories":["视频","口播"],"tags":["热门","剪映同款"],"languages":["zh-cn"],"emotions":["happy"],
+		"trial_url":"https://example.org/sample.mp3"}]}`, body)
+	for _, keyword := range []string{"广告", "AD-voice", "旁白", "剪映同款"} {
+		reply := request(engine, "speakerkey", fmt.Sprintf(`{"model":"seed-tts-2.0","keyword":%q}`, keyword), 200)
+		assert.Contains(t, reply, `"voice":"ad-Voice"`)
+		assert.NotContains(t, reply, "Vivi")
+	}
+	second := request(engine, "speakerkey", `{"model":"seed-tts-2.0","page":2,"limit":1}`, 200)
+	assert.Contains(t, second, `"total":2`)
+	assert.Contains(t, second, `"voice":"ad-Voice"`)
+	assert.NotContains(t, second, "Vivi")
+	assert.Contains(t, request(engine, "speakerkey", `{"model":"seed-tts-2.0","language":"ja"}`, 200), `"speakers":[]`)
+
+	for key, status := range map[string]int{"": 401, "unknown": 401, "restricted": 403, "empty": 403, "disabled": 401, "expired": 401} {
+		request(engine, key, list, status)
+	}
+	http.DefaultTransport = speakerTransport(func(*http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})
+	timeout := gin.New()
+	SetRelayRouter(timeout)
+	assert.Contains(t, request(timeout, "speakerkey", list, 504), "speakers_timeout")
+	require.NoError(t, model.DB.Model(&channel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	request(engine, "speakerkey", list, 403)
+	require.NoError(t, model.DB.Model(&channel).Update("status", common.ChannelStatusEnabled).Error)
+	require.NoError(t, model.DB.Model(&ability).Update("enabled", false).Error)
+	request(engine, "speakerkey", list, 403)
+	assert.Equal(t, []int{1, 2}, pages)
+	var after model.Token
+	require.NoError(t, model.DB.First(&after, tokens[0].Id).Error)
+	assert.Equal(t, 20, after.RemainQuota)
+	assert.Zero(t, after.UsedQuota)
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	assert.Equal(t, 100, user.Quota)
+}
+
+func TestSpeakerCatalogExpiry(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		http.DefaultTransport = speakerTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 2 {
+				return nil, context.DeadlineExceeded
+			}
+			if calls == 1 {
+				// Fixed clock and test credentials, cross-checked with Volcengine Python SDK 1.0.231.
+				assert.Equal(t, "HMAC-SHA256 Credential=ak/20000101/cn-beijing/speech_saas_prod/request, "+
+					"SignedHeaders=content-type;host;x-content-sha256;x-date, "+
+					"Signature=c96c5634269e328dafd6db7e37e24067524efe81ebb01ba6973c7dee5124f90c", r.Header.Get("Authorization"))
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"Result":{"Total":0,"Speakers":[]}}`))}, nil
+		})
+		catalog := service.NewSpeakerCatalog("ak", "sk")
+		_, err := catalog.List(t.Context())
+		require.NoError(t, err)
+		time.Sleep(59 * time.Minute)
+		_, err = catalog.List(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 1, calls)
+		time.Sleep(time.Minute)
+		_, err = catalog.List(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		time.Sleep(14 * time.Second)
+		_, err = catalog.List(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 2, calls)
+		time.Sleep(time.Second)
+		_, err = catalog.List(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 3, calls)
+	})
 }
