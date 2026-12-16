@@ -133,6 +133,146 @@ func TestSeedAudioSettlesOnOriginalDurationAndKeepsOnlyDownloadURL(t *testing.T)
 	assert.JSONEq(t, `{"url":"https://example.test/audio.mp3","original_duration":7.5,"duration":15}`, string(parsed.TaskData))
 }
 
+func TestDoubaoAudioOfficialParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name, plugin, model, input, want string
+	}{
+		{
+			"3.0 native controls", "doubao-speech", "doubao-seed-tts-3.0",
+			`{"text":"你好！","voice_id":"voice-3","language_code":"zh-CN","session_id":"conversation",
+			 "voice_settings":{"speed":0.8,"volume":1.4,"pitch":0,"instructions":["轻声"],"fidelity_boost":false},
+			 "output_format":{"format":"pcm","sample_rate":16000},"watermark":{"aigc_watermark":false},
+			 "pronunciation_dictionary":{"tone":["a/b"]},"enable_inline_tag":false,"text_normalization":false,
+			 "enable_subtitle":true,"silence_duration":0,"future_option":{"x":0}}`,
+			`{"model_id":"doubao-seed-tts-3.0","text":"你好！","language_code":"zh","session_id":"conversation",
+			 "voice_settings":{"speed":0.8,"volume":1.4,"pitch":0,"instructions":["轻声"],"fidelity_boost":false},
+			 "output_format":{"format":"pcm","sample_rate":16000},"watermark":{"aigc_watermark":false},
+			 "pronunciation_dictionary":{"tone":["a/b"]},"enable_inline_tag":false,"text_normalization":false,
+			 "enable_subtitle":true,"silence_duration":0,"future_option":{"x":0}}`,
+		},
+		{
+			"3.0 SSML and rate", "doubao-speech", "doubao-seed-tts-3.0",
+			`{"ssml":"<speak>Hi</speak>","speech_rate":25,"voice_settings":{"pitch":2},"output_format":{"format":"ogg_opus","bit_rate":64000}}`,
+			`{"model_id":"doubao-seed-tts-3.0","ssml":"<speak>Hi</speak>","language_code":"auto","voice_settings":{"pitch":2,"speed":1.25},"output_format":{"format":"ogg_opus","sample_rate":48000,"bit_rate":64000}}`,
+		},
+		{
+			"2.0 native body", "doubao-speech", "seed-tts-2.0",
+			`{"user":{"uid":"user-1"},"req_params":{"text":"Hi","speaker":"voice-2","model":"seed-tts-2.0-standard",
+			 "audio_params":{"format":"wav","sample_rate":16000,"speech_rate":-10,"loudness_rate":0,"enable_subtitle":true},
+			 "additions":"{\"disable_markdown_filter\":false}","extra":[0,false]}}`,
+			`{"user":{"uid":"user-1"},"req_params":{"text":"Hi","speaker":"voice-2","model":"seed-tts-2.0-standard",
+			 "audio_params":{"format":"wav","sample_rate":16000,"speech_rate":-10,"loudness_rate":0,"enable_subtitle":true},
+			 "additions":"{\"disable_markdown_filter\":false}","extra":[0,false]}}`,
+		},
+		{
+			"2.0 existing aliases with options", "doubao-speech", "seed-tts-2.0",
+			`{"input":"Hi","voice":"voice-2","speech_rate":12,"audio_params":{"bit_rate":64000,"emotion":"happy"},"additions":{"context_texts":["轻声"]}}`,
+			`{"req_params":{"text":"Hi","speaker":"voice-2","audio_params":{"format":"mp3","sample_rate":24000,"speech_rate":12,"bit_rate":64000,"emotion":"happy"},"additions":"{\"context_texts\":[\"轻声\"]}"}}`,
+		},
+		{
+			"2.0 flat expression controls", "doubao-speech", "seed-tts-2.0",
+			`{"input":"Hi","voice":"vv","loudness_rate":0,"enable_subtitle":false,"context_texts":["平静"]}`,
+			`{"req_params":{"text":"Hi","speaker":"vv","audio_params":{"format":"mp3","sample_rate":24000,"speech_rate":0,"loudness_rate":0,"enable_subtitle":false},"additions":"{\"context_texts\":[\"平静\"]}"}}`,
+		},
+		{
+			"ASR nested options", "doubao-speech", "volc.seedasr.auc",
+			`{"user":{"uid":"client"},"audio":{"url":"https://example.org/a.mp3","format":"mp3","rate":16000,"bits":16,"channel":2,"codec":"raw"},
+			 "request":{"enable_itn":false,"enable_punc":false,"enable_speaker_info":true,"ssd_version":"200","corpus":{"boosting_table_name":"names"}}}`,
+			`{"user":{"uid":"client"},"audio":{"url":"https://example.org/a.mp3","format":"mp3","rate":16000,"bits":16,"channel":2,"codec":"raw"},
+			 "request":{"model_name":"bigmodel","enable_itn":false,"enable_punc":false,"enable_speaker_info":true,"show_utterances":true,"ssd_version":"200","corpus":{"boosting_table_name":"names"}}}`,
+		},
+		{
+			"ASR existing aliases", "doubao-speech", "volc.seedasr.auc",
+			`{"audio_url":"https://example.org/a.mp3","format":"mp3","language":"zh-CN","request":{"enable_ddc":true,"show_utterances":false}}`,
+			`{"audio":{"url":"https://example.org/a.mp3","format":"mp3","language":"zh-CN"},"request":{"model_name":"bigmodel","enable_itn":true,"enable_punc":true,"show_utterances":false,"enable_ddc":true}}`,
+		},
+		{
+			"Seed Audio references and config", "seed-audio", "seed-audio-1.0",
+			`{"text_prompt":"hello","references":[{"speaker":"voice"}],"audio_config":{"pitch_rate":0,"enable_subtitle":false},"watermark":{"aigc_watermark":true}}`,
+			`{"model":"seed-audio-1.0","text_prompt":"hello","references":[{"speaker":"voice"}],"audio_config":{"pitch_rate":0,"enable_subtitle":false},"watermark":{"aigc_watermark":true}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, err := plugins.Source(tc.plugin)
+			require.NoError(t, err)
+			plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: tc.plugin})
+			require.NoError(t, err)
+			var input map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(tc.input, &input))
+			input["model"] = tc.model
+			decode := "speak"
+			switch tc.model {
+			case "volc.seedasr.auc":
+				decode = "transcribe"
+			case "seed-audio-1.0":
+				decode = "createAudio"
+			}
+			intent, err := plugin.Engine.CallPath(t.Context(), "native", []string{decode}, map[string]any{
+				"body": map[string]any{"kind": "json", "value": input},
+			})
+			require.NoError(t, err)
+			ctx := map[string]any{"model": tc.model, "baseUrl": "https://openspeech.bytedance.com", "apiKey": "test-channel",
+				"requestBody": intent.(map[string]any)["requestBody"]}
+			if input["ssml"] != nil {
+				reserved, err := plugin.Engine.Call(t.Context(), "extractUsage", ctx)
+				require.NoError(t, err)
+				assert.Equal(t, 0.017, reserved.(map[string]any)["kilochars"])
+			}
+			submit, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+			require.NoError(t, err)
+			desc := submit.(map[string]any)
+			raw, err := common.Marshal(desc["body"])
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(raw))
+			assert.Equal(t, "test-channel", desc["headers"].(map[string]any)["X-Api-Key"])
+			if input["voice_id"] != nil {
+				assert.Equal(t, "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/voice-3/streaming", desc["url"])
+			}
+		})
+	}
+}
+
+func TestDoubaoSpeechNativeAudioAndSubtitles(t *testing.T) {
+	source, err := plugins.Source("doubao-speech")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "doubao-speech"})
+	require.NoError(t, err)
+	const sentence = `"text":"Hi","words":[{"word":"Hi","startTime":0,"endTime":0.5}]`
+	for _, tc := range []struct {
+		name, input, stream, mime string
+	}{
+		{
+			"2.0 WAV", `{"model":"seed-tts-2.0","req_params":{"text":"Hi","audio_params":{"format":"wav","sample_rate":16000,"enable_subtitle":true}}}`,
+			`{"code":0,"data":"YWJj","sentence":{` + sentence + `}}
+{"code":20000000,"usage":{"text_words":2}}`, "audio/wav",
+		},
+		{
+			"3.0 PCM", `{"model":"doubao-seed-tts-3.0","text":"Hi","output_format":{"format":"pcm","sample_rate":16000},"enable_subtitle":true}`,
+			`{"event":"audio","audio":"YWJj"}
+{"event":"alignment",` + sentence + `}
+{"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED","usage":{"characters":2}}`, "audio/pcm",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(tc.input, &input))
+			intent, err := plugin.Engine.CallPath(t.Context(), "native", []string{"speak"}, map[string]any{
+				"body": map[string]any{"kind": "json", "value": input},
+			})
+			require.NoError(t, err)
+			ctx := map[string]any{"model": input["model"], "publicTaskId": "test", "requestBody": intent.(map[string]any)["requestBody"]}
+			usage, err := plugin.Engine.Call(t.Context(), "extractUsage", ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 0.002, usage.(map[string]any)["kilochars"])
+			resp, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, map[string]any{"body": tc.stream})
+			require.NoError(t, err)
+			raw, err := common.Marshal(resp.(map[string]any)["taskData"])
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"audio_chunks":["YWJj"],"characters":2,"sample_rate":16000,"mime_type":"`+tc.mime+`","subtitles":[{`+sentence+`}]}`, string(raw))
+		})
+	}
+}
+
 func TestDoubaoSpeechReturnsInlineMP3AndMetersProviderCharacters(t *testing.T) {
 	const modelName = "seed-tts-2.0"
 	const path = "/doubao/api/v3/tts/unidirectional"
@@ -155,7 +295,11 @@ func TestDoubaoSpeechReturnsInlineMP3AndMetersProviderCharacters(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, path, nil)
 	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Generation: generation, Plugin: binding.Plugin, Route: binding.Route})
-	c.Set("task_request", map[string]any{"text": "你好！", "speaker": "zh_female_vv_uranus_bigtts", "speechRate": 0})
+	intent, err := plugin.Engine.CallPath(t.Context(), "native", []string{"speak"}, map[string]any{
+		"body": map[string]any{"kind": "json", "value": map[string]any{"model": modelName, "input": "你好！"}},
+	})
+	require.NoError(t, err)
+	c.Set("task_request", intent.(map[string]any)["requestBody"])
 	_, err = adaptor.BuildRequestBody(c, info)
 	require.NoError(t, err)
 	assert.Equal(t, modelName, adaptor.submit.Headers["X-Api-Resource-Id"])
@@ -205,6 +349,16 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 		{"model": name, "input": "a", "speech_rate": 101},
 		{"model": name, "input": strings.Repeat("字", 1001)},
 		{"model": name, "input": "a", "language_code": "not a language"},
+		{"model": name, "input": "a", "model_id": "other"},
+		{"model": name, "input": "a", "ssml": "<speak>Hi</speak>"},
+		{"model": name, "input": "a", "text": "different"},
+		{"model": name, "input": "a", "output_format": map[string]any{"format": "wav"}},
+		{"model": name, "input": "a", "voice_settings": map[string]any{"speed": 0}},
+		{"model": name, "input": "a", "voice_settings": []string{}},
+		{"model": "seed-tts-2.0", "req_params": map[string]any{"text": strings.Repeat("a", 1001)}},
+		{"model": "seed-tts-2.0", "req_params": map[string]any{"ssml": strings.Repeat("a", 1001)}},
+		{"model": "seed-tts-2.0", "input": "hi", "req_params": map[string]any{"text": "new"}},
+		{"model": "seed-tts-2.0", "input": "hi", "req_params": map[string]any{"audio_params": map[string]any{"speech_rate": 101}}},
 	} {
 		_, err := decode(invalid)
 		require.Error(t, err)
@@ -220,7 +374,7 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 		require.NoError(t, err)
 		raw, err := common.Marshal(value)
 		require.NoError(t, err)
-		assert.Contains(t, string(raw), `"languageCode":"`+code+`"`)
+		assert.Contains(t, string(raw), `"language_code":"`+code+`"`)
 	}
 
 	const voice = "ICL_uranus_female_guanhuaifuwu_女93_tob_v3"
@@ -305,6 +459,20 @@ func TestDoubaoASRPollsStatusHeaderAndMetersRecordingDuration(t *testing.T) {
 		OriginModelName: modelName,
 		TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
 	}
+	for _, invalid := range []string{
+		`{"audio":{"url":"http://example.org/a","format":"mp3"}}`,
+		`{"audio_url":"https://example.org/a","format":"mp3","audio":{"url":"https://example.org/b"}}`,
+		`{"audio_url":"https://example.org/a","format":"mp3","request":{"model_name":"other"}}`,
+		`{"audio_url":"https://example.org/a","format":"mp3","request":[]}`,
+	} {
+		var input map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(invalid, &input))
+		input["model"] = modelName
+		_, err := plugin.Engine.CallPath(t.Context(), "native", []string{"transcribe"}, map[string]any{
+			"body": map[string]any{"kind": "json", "value": input},
+		})
+		require.Error(t, err)
+	}
 	for _, format := range []string{"m4a", "aac"} {
 		adaptor := New(plugin)
 		adaptor.Init(info)
@@ -326,13 +494,13 @@ func TestDoubaoASRPollsStatusHeaderAndMetersRecordingDuration(t *testing.T) {
 	adaptor.Init(info)
 	task := &model.Task{TaskID: "task_public", Properties: model.Properties{OriginModelName: modelName}}
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"X-Api-Status-Code": {"20000000"}}}
-	const rawResult = `{"audio_info":{"duration":6312},"result":{"text":"你好。再见。","utterances":[{"start_time":0,"end_time":825,"text":"你好。","words":[{}]},{"start_time":1010,"end_time":2300,"text":"再见。"},{"start_time":-1,"end_time":30,"text":"invalid"}]}}`
+	const rawResult = `{"audio_info":{"duration":6312},"result":{"text":"你好。再见。","utterances":[{"start_time":0,"end_time":825,"text":"你好。","words":[{"text":"好","start_time":310,"end_time":800}],"additions":{"speaker":"1","channel_id":"2"}},{"start_time":1010,"end_time":2300,"text":"再见。"},{"start_time":-1,"end_time":30,"text":"invalid"}]}}`
 	result, err := adaptor.ParseTaskResult(task, response, []byte(rawResult))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusSuccess, result.Status)
 	assert.InDelta(t, 6.312/3600, result.UsageFacts["hours"], 1e-12)
 	for _, tc := range []struct{ data, expected string }{
-		{rawResult, `{"id":"task_public","model":"volc.seedasr.auc","status":"completed","duration_seconds":6.312,"text":"你好。再见。","utterances":[{"start_ms":0,"end_ms":825,"text":"你好。"},{"start_ms":1010,"end_ms":2300,"text":"再见。"}]}`},
+		{rawResult, `{"id":"task_public","model":"volc.seedasr.auc","status":"completed","duration_seconds":6.312,"text":"你好。再见。","utterances":[{"start_ms":0,"end_ms":825,"text":"你好。","words":[{"text":"好","start_time":310,"end_time":800}],"additions":{"speaker":"1","channel_id":"2"}},{"start_ms":1010,"end_ms":2300,"text":"再见。"}]}`},
 		{`{"audio_info":{"duration":6312},"result":{"text":"你好。"}}`, `{"id":"task_public","model":"volc.seedasr.auc","status":"completed","duration_seconds":6.312,"text":"你好。","utterances":[]}`},
 	} {
 		var data any

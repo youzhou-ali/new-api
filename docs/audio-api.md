@@ -8,9 +8,11 @@
 | --- | --- | --- | --- |
 | 语音、音效与配乐生成 | `seed-audio-1.0` | `POST /doubao/api/v3/tts/create` | JSON，含下载 URL 和生成时长 |
 | 查询朗读音色 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/speakers` | JSON，含筛选后的总数和当前页音色 |
-| 文本转语音 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/unidirectional` | JSON，含按顺序排列的 MP3 分片 |
+| 文本转语音 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/unidirectional` | JSON，含按顺序排列的音频分片和可选字幕 |
 | 提交录音转写 | `volc.seedasr.auc` | `POST /doubao/api/v3/auc/bigmodel/submit` | JSON，含 PackAPI 任务 ID |
 | 查询录音转写 | `volc.seedasr.auc` | `GET /doubao/api/v3/auc/bigmodel/tasks/{id}` | JSON，含状态、转写文本和分句时间戳 |
+
+调用豆包官方渠道时，在 JSON 顶层指定中转模型 `model`，其他参数按对应接口的官方层级传入。中转站保留嵌套字段、数组、`false` 和 `0`。上游地址、鉴权、资源 ID、请求 ID 和用量回传由中转站配置。不要在请求体中放凭证。简写和原生字段任选一种，避免同一参数传入不同值。
 
 以下示例在服务端环境中读取 `PACKAPI_API_KEY`。
 
@@ -20,7 +22,7 @@ PACKAPI_BASE_URL=https://relay.cubework.me:8443
 
 ## 用提示词和参考素材生成音频
 
-`text_prompt` 最多 3,000 字符。`audio_config` 可指定格式和采样率。响应中的 `original_duration` 是计费秒数，`duration` 是后处理后的时长。`url` 是有效期两小时的签名链接，收到后应下载并保存到 Cube 文件存储。下载该链接时无需发送 PackAPI Key。 [豆包音频生成参数](https://docs.volcengine.com/docs/doubao-voice/audio-generation-http?lang=zh)
+`text_prompt` 最多 3,000 字符。请求体原样传给豆包，`audio_config` 支持配置格式、采样率、语速、音量、音高和字幕，也可传 `references`、`watermark` 等字段。响应中的 `original_duration` 是计费秒数，`duration` 是后处理后的时长。`url` 是有效期两小时的签名链接，收到后应下载并保存到 Cube 文件存储。下载该链接时无需发送 PackAPI Key。 [豆包音频生成参数](https://docs.volcengine.com/docs/doubao-voice/audio-generation-http?lang=zh)
 
 ```bash
 curl --fail-with-body --silent --show-error \
@@ -66,7 +68,7 @@ curl --fail-with-body --silent --show-error \
 
 ## 用指定音色朗读文本
 
-`input` 最多 1,000 字符。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。输出为 24 kHz MP3，将每个分片单独解码为二进制，再按顺序拼接。
+`input` 最多 1,000 字符。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。默认输出为 24 kHz MP3，将每个分片单独解码为二进制，再按顺序拼接。也可用 `pcm`、`ogg_opus`（48 kHz）或仅 2.0 支持的 `wav`，按响应的 `mime_type` 和 `sample_rate` 处理。启用字幕后，`subtitles` 按顺序返回各段的字词及时间戳（秒）。返回结果含 Base64 分片，整份 JSON 上限 8 MiB，长文本使用无压缩音频时建议分段。
 
 - [2.0](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) 默认音色为 Vivi（`zh_female_vv_uranus_bigtts`）。
 - [3.0](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming?lang=zh) 默认音色为团子（`multi_female_tuanzi_v3_uranus_bigtts`）。`language_code` 默认为 `auto`，普通话用 `zh`（中转站也接受 `zh-CN`），方言使用完整代码，例如四川话用 `zh-CN-x-sichuan`。详见[语种表](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-language-support?lang=zh)。语速映射到 0.5–2.0 倍。下例请求体换成 `{"model":"doubao-seed-tts-3.0","input":"你好，世界！"}` 即可调用。
@@ -88,6 +90,40 @@ Path("speech.mp3").write_bytes(b"".join(base64.b64decode(c) for c in speech["aud
 PY
 ```
 
+### 传入豆包原生朗读参数
+
+2.0 支持完整的 `req_params`。也可在 `input` 和 `voice` 旁直接给出 `audio_params` 和 `additions`。后者可以传官方要求的 JSON 字符串，传对象时中转站会序列化一次。
+
+```json
+{
+  "model": "seed-tts-2.0",
+  "req_params": {
+    "text": "你好，欢迎来到这里。",
+    "speaker": "zh_female_vv_uranus_bigtts",
+    "audio_params": {"format": "mp3", "sample_rate": 16000, "speech_rate": -10, "loudness_rate": 0, "enable_subtitle": true},
+    "additions": {"context_texts": ["温柔自然"], "post_process": {"pitch": 2}}
+  }
+}
+```
+
+3.0 使用顶层 `text` 或 `ssml`，二选一。用 `voice` 或 `voice_id` 指定路径中的音色，`model_id` 由中转站设置。可传 `pronunciation_dictionary`、`session_id`、`watermark` 等官方参数。设置 `voice_settings.speed` 时可省略 `speech_rate`。
+
+```json
+{
+  "model": "doubao-seed-tts-3.0",
+  "text": "你好，欢迎来到这里。",
+  "voice_id": "multi_female_tuanzi_v3_uranus_bigtts",
+  "language_code": "zh",
+  "voice_settings": {"speed": 0.9, "volume": 1.1, "pitch": 0, "instructions": ["温柔自然"]},
+  "output_format": {"format": "mp3", "sample_rate": 16000, "bit_rate": 64000},
+  "enable_subtitle": true,
+  "text_normalization": false,
+  "silence_duration": 0
+}
+```
+
+### 已验证的 2.0 音色
+
 以下 2.0 音色均用当前豆包语音 Key 直连合成验证。风格按官方音色库的场景整理。 [豆包官方音色库](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)
 
 | `voice` | 名称 | 性别 | 场景 |
@@ -105,7 +141,7 @@ PY
 
 Cube 服务端从已授权的会话路径打开录音，用 OSS SDK 直接上传到阿里云私有 Bucket。SDK 可分片读取和上传大文件。上传完成后，为该对象生成豆包可以从公网访问的 HTTPS GET 签名 URL，建议有效期 6 小时，使用临时凭据时也要检查凭据的到期时间。PackAPI 仅接收包含链接的 JSON，豆包从 OSS 下载录音。任务到达终态后由 Cube 清理临时对象，并用 OSS 生命周期规则清理遗留对象和未完成的分片。适用阿里云公网域名限制的中国内地 Bucket 要用绑定了 TLS 证书的自定义域名签名。 [OSS 分片上传](https://www.alibabacloud.com/help/zh/oss/developer-reference/large-file-upload-manager-using-oss-sdk-for-python-v2) · [OSS 签名下载](https://www.alibabacloud.com/help/zh/oss/developer-reference/python-download-using-a-presigned-url) · [OSS 外网域名规则](https://www.alibabacloud.com/help/zh/oss/user-guide/regions-and-endpoints)
 
-`format` 支持 `mp3`、`wav`、`ogg`、`m4a` 和 `aac`。可选 `language` 使用 `zh-CN`、`en-US` 等语种代码。Cube 上传前按豆包标准版限制校验，文件小于 512 MB，时长小于 5 小时。`audio_url` 最长 4,096 字符，签名查询参数原样提交。 [豆包标准版限制](https://docs.volcengine.com/docs/doubao-voice/access-must-read-1?lang=zh) · [豆包提交接口](https://docs.volcengine.com/docs/doubao-voice/task-submission-http-1?lang=zh)
+`format` 支持 `mp3`、`wav`、`ogg`、`m4a`、`aac`、`spx`、`amr` 和 `raw`，具体编码以豆包模型支持为准。可选 `language` 使用 `zh-CN`、`en-US` 等语种代码。Cube 上传前按豆包标准版限制校验，文件小于 512 MB，时长小于 5 小时。`audio_url` 最长 4,096 字符，签名查询参数原样提交。 [豆包标准版限制](https://docs.volcengine.com/docs/doubao-voice/access-must-read-1?lang=zh) · [豆包提交接口](https://docs.volcengine.com/docs/doubao-voice/task-submission-http-1?lang=zh)
 
 ```bash
 # ASR_AUDIO_URL 由 Cube 上传文件后生成，以下示例为手机录音 M4A。
@@ -121,6 +157,16 @@ TASK_ID=$(jq -er '.id' transcription.json)
 curl --fail-with-body --silent --show-error \
   -H "Authorization: Bearer ${PACKAPI_API_KEY}" \
   "${PACKAPI_BASE_URL}/doubao/api/v3/auc/bigmodel/tasks/${TASK_ID}"
+```
+
+也可按官方结构传入 `audio`、`request` 和 `user`。`audio.url` 与简写 `audio_url` 均要求 HTTPS。`request.model_name` 使用 `bigmodel`，`enable_itn`、`enable_punc` 和 `show_utterances` 仅在未提供时默认开启。开启说话人分离时需保留分句，读取 `utterances[].additions.speaker`，词级信息在 `utterances[].words`。
+
+```json
+{
+  "model": "volc.seedasr.auc",
+  "audio": {"url": "https://media.example.com/meeting.mp3", "format": "mp3", "language": "zh-CN", "channel": 1},
+  "request": {"enable_itn": false, "enable_punc": false, "show_utterances": true, "enable_speaker_info": true, "ssd_version": "200"}
+}
 ```
 
 保存返回的 `id`，每 5–15 秒查询一次。`queued` 和 `in_progress` 继续轮询，`completed` 时读取 `text`、`duration_seconds` 和 `utterances`。每个分句的 `start_ms`、`end_ms` 都以录音开头为基准。历史任务或无可用分句时 `utterances` 为空数组。`failed` 时结束并记录 `error`。豆包报告未检测到人声时，任务进入 `failed` 并退回预扣额度。查询动作本身无生成费。提交超时且未拿到 ID 时，先查任务或使用日志再决定是否重试，避免重复产生费用。 [豆包结果查询](https://docs.volcengine.com/docs/doubao-voice/result-query-http-1?lang=zh)
