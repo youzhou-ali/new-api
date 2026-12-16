@@ -16,7 +16,7 @@
 ops/cube-relay/deploy.sh <版本>
 ```
 
-脚本在 Mac 下载镜像，上传 ECS 后校验 SHA-256，再导入并删除临时包。`--load-only` 仅导入。正常升级先做逻辑备份，再更换中转容器。健康检查失败只换回前一版镜像。避免并行部署，连接中断时可用 `journalctl -u cube-relay-update` 查结果。
+脚本在 Mac 下载镜像，上传 ECS 后校验 SHA-256，再导入并删除临时包。`--load-only` 仅导入。正常升级由 ECS 的 `update.sh` 更换中转容器，不导出数据库。健康检查失败只换回前一版镜像。避免并行部署，连接中断时可用 `journalctl -u cube-relay-update` 查结果。
 
 ### 豆包音色目录
 
@@ -28,7 +28,9 @@ ops/cube-relay/deploy.sh <版本>
 
 ## 备份与恢复
 
-主机时间每天 03:00 定时执行 `./backup.sh`，在 `backups/` 保留 7 天的 SQL 文件。按需运行的 MySQL 8.0.36 客户端只导出中转库的结构和数据。恢复时要执行完整文件，包含 mysqldump 结束注释后的事务，用于精确恢复已结算任务中的 JSON 计费小数。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。另行核实 RDS 的自动备份和日志保留策略。
+日常使用 RDS 的自动快照和日志备份。恢复前核对可恢复时间范围，先将中转库恢复到隔离环境并核账。ECS 上的 `cube-relay-backup.timer` 已停用，升级和迁移时不要启用。旧主机可用 `systemctl disable --now cube-relay-backup.timer` 停用并取消开机自启。
+
+仅在明确需要独立 SQL 副本时手动运行 `./backup.sh`。MySQL 8.0.36 客户端只导出中转库的结构和数据。恢复时要执行完整文件，包含 mysqldump 结束注释后的事务，用于精确恢复已结算任务中的 JSON 计费小数。备份含密钥和账单，目录权限为 0700，文件为 0600，异地副本需加密。定时器停用后不会每日清理文件，手动导出后按需清理。
 
 恢复时，在隔离的空库中用维护账号执行 `mysql --login-path=<恢复配置> <空库名> < <备份文件>`。核对表、索引、管理员、渠道、绑定、余额、扣费明细与充值流水。先停止写入并备份现状，再按核对结果决定如何恢复中转库。整实例回滚会同时影响 Cube 的两个库，禁止用它覆盖现网。
 
@@ -38,7 +40,7 @@ ops/cube-relay/deploy.sh <版本>
 cd /opt/cube-relay
 docker compose ps
 docker compose logs --tail=100 relay
-systemctl list-timers cube-relay-backup.timer
+systemctl show cube-relay-backup.timer -p ActiveState -p UnitFileState
 ```
 
 检查日志时隐去请求内容和凭据。主机 certbot 自动续期，续期钩子重载中转 Nginx。请保留切换前的 PostgreSQL 卷和受保护的旧目录，清理磁盘时不要清卷。

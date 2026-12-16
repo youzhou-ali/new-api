@@ -48,7 +48,7 @@ docker compose --profile maintenance config --quiet
 
 ```bash
 set -e
-systemctl stop cube-relay-backup.timer
+systemctl disable --now cube-relay-backup.timer
 # 确认维护进程已退出，Cube 写入方已停
 cd /opt/cube-relay
 docker compose stop nginx relay
@@ -80,9 +80,6 @@ docker compose exec -T relay wget -qO- http://localhost:3000/api/status
 ```bash
 set -e
 cd /opt/cube-relay
-install -m 644 cube-relay-backup.service cube-relay-backup.timer /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now cube-relay-backup.timer
 docker compose up -d --pull never --wait nginx
 ```
 
@@ -91,7 +88,7 @@ docker compose up -d --pull never --wait nginx
 - 核实中转连接的是新库。Cube 仍走 `http://relay:3000`，开发和后台仍走 `https://relay.cubework.me:8443`。复核登录入口、未认证模型请求返回 401、授权模型列表以及 Cube 现有全部绑定（上次 10 个）的余额、账单合计、空间和 Run 分组、充值流水。检查渠道和价格，Gemini 保持禁用。若做真实调用，使用独立限额 Key 并核对新增扣费。
 - 导入报错时保持停写。提交前失败会回滚。若提交结果不明，先 `./migrate.sh verify`，仅当确认仍为空库才可重试复制。独立复核要在新中转启动前执行，启动后后台任务会修改数据。
 - 新库未接收新业务写入时，可停新版，换回受保护的原目录、原镜像和原定时器，用原 Compose 启动 PostgreSQL、Redis、中转和入口，再启动 Cube。已有新业务写入就保持停写，按[恢复流程](README.md#备份与恢复)先在隔离库恢复、对账。禁止直接切回旧账本或对整个共享 RDS 做覆盖恢复。
-- 验收后检查定时器和首份可恢复备份。旧 PostgreSQL 保持停止，何时删除旧卷和备份另行决定。
+- 验收后检查 RDS 自动快照、日志备份和可恢复时间范围。旧 PostgreSQL 保持停止，何时删除旧卷和备份另行决定。
 
 ## 5. 本地验证记录
 
@@ -109,3 +106,5 @@ docker compose up -d --pull never --wait nginx
 - 首次复制在任务快照的 JSON 小数校验处回滚。确认所有目标表为空后，改用 DECIMAL 写回原始预估值。重新导入及独立逐行验证均通过，共 39 张表、105,739 行。33 个自增字段检查通过，预留旧用户编号。
 - Cube 的 10 个绑定、余额、用量、分组、充值和 1,357 条窗口内的消费记录汇总摘要一致。已验证内网管理鉴权、授权模型列表、公网登录页、未授权请求拦截与 Cube readiness。此次未提交计费生成任务。
 - 在无网络的临时 MySQL 8.0.36 中恢复新备份，核对 39 张表。用户、密钥、充值、日志、渠道、配置、60 条任务及其中 7 个精确小数与线上逐表摘要一致。已实测系统备份服务并启用每日定时器。
+
+2026-12-16，确认 RDS 自动快照、日志备份和可恢复时间范围后，停用 ECS 定时器并清理现用中转目录的历史 SQL 导出。后续按[备份与恢复](README.md#备份与恢复)执行。
