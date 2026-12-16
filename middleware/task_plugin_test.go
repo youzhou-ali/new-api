@@ -2443,6 +2443,11 @@ func TestLegacyVideoPreservesOfficialOptions(t *testing.T) {
 				body := c.GetStringMap("task_request")
 				require.Equal(t, name, body["model"])
 				metadata := body["metadata"].(map[string]any)
+				if body["prompt"] == "frames" {
+					assert.Equal(t, []any{"https://example.com/first", "https://example.com/last"}, body["images"])
+					c.Status(http.StatusNoContent)
+					return
+				}
 				if body["prompt"] == "hello" {
 					c.Status(http.StatusNoContent)
 					return
@@ -2462,6 +2467,8 @@ func TestLegacyVideoPreservesOfficialOptions(t *testing.T) {
 			}{
 				{"application/json", `{"model":"` + name + `","prompt":"hello","image":"","images":null,"metadata":"","duration":0,"seconds":null}`, 204},
 				{"application/x-www-form-urlencoded", "model=" + name + "&prompt=hello&duration=0&metadata=", 204},
+				{"application/x-www-form-urlencoded", "model=" + name + "&prompt=frames&images=https://example.com/first&images=https://example.com/last", 204},
+				{"application/json", `{"model":"` + name + `","prompt":"hello","metadata":null}`, 204},
 				{"application/json", `{"model":"` + name + `","content":"invalid","seconds":4,"duration":5}`, 400},
 			} {
 				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.data))

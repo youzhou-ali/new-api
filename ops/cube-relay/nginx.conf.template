@@ -81,6 +81,12 @@ server {
         return 200 '{"error":{"message":"$relay_error_code","type":"new_api_error","code":"$relay_error_code"}}';
     }
 
+    # Long speech returns one JSON response after synthesis and settlement.
+    location = /doubao/api/v3/tts/unidirectional {
+        proxy_read_timeout 1800s;
+        proxy_pass $relay_upstream;
+    }
+
     location / {
         proxy_pass $relay_upstream;
     }

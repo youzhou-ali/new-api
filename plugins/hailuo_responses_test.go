@@ -895,3 +895,23 @@ func TestHailuoNativeFields(t *testing.T) {
 		}
 	}
 }
+
+func TestHailuoVideoFrameAliases(t *testing.T) {
+	plugin := loadHailuoPlugin(t)
+	const model = "MiniMax-Hailuo-02"
+	for _, body := range []map[string]any{
+		{"kind": "json", "value": map[string]any{"model": model, "prompt": "moving", "metadata": nil, "images": []any{"https://a.test/first", "https://a.test/last"}}},
+		{"kind": "multipart", "fields": map[string][]string{"prompt": {"moving"}, "images": {"https://a.test/first", "https://a.test/last"}}},
+	} {
+		decoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"path": "/v1/video/generations", "body": body, "model": model,
+		})
+		require.NoError(t, err)
+		intent := alibabaObject(t, decoded)
+		out := callHailuoHook(t, plugin, "buildSubmitRequest", map[string]any{"upstreamModel": model, "requestBody": intent["requestBody"]})
+		outBody := alibabaObject(t, out["body"])
+		assert.Equal(t, "https://a.test/first", outBody["first_frame_image"])
+		assert.Equal(t, "https://a.test/last", outBody["last_frame_image"])
+		assert.Equal(t, "image_to_video", out["action"])
+	}
+}

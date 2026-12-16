@@ -121,6 +121,9 @@ func TestSeedAudioSettlesOnOriginalDurationAndKeepsOnlyDownloadURL(t *testing.T)
 	reserved, err := adaptor.ExtractUsageFactsValidated(c, info)
 	require.NoError(t, err)
 	assert.Equal(t, 120.0, reserved["seconds"])
+	_, rejected := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"original_duration":10}`))}, info)
+	require.NotNil(t, rejected)
+	assert.True(t, rejected.NoRetry)
 
 	body := `{"url":"https://example.test/audio.mp3","original_duration":7.5,"duration":15,"audio":"` +
 		strings.Repeat("A", maxTaskPluginPersistedJSONBytes) + `"}`
@@ -403,7 +406,8 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 		{"model": name, "input": "a", "voice": "../other"},
 		{"model": name, "input": "a", "voice": "a%2Fb"},
 		{"model": name, "input": "a", "speech_rate": 101},
-		{"model": name, "input": strings.Repeat("字", 1001)},
+		{"model": name, "input": strings.Repeat("字", 10001)},
+		{"model": name, "text": strings.Repeat("😀", 10001)},
 		{"model": name, "input": "a", "language_code": "not a language"},
 		{"model": name, "input": "a", "model_id": "other"},
 		{"model": name, "input": "a", "ssml": "<speak>Hi</speak>"},
@@ -487,7 +491,7 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 	for _, data := range []string{
 		ready + final, ready + audio, ready + audio + `{"event":"error"}`,
 		ready + audio + `{"event":"final","is_final":true,"reason":"FAILED"}`,
-		ready + audio + withUsage(-1), ready + audio + withUsage(2001),
+		ready + audio + withUsage(-1), ready + audio + withUsage(20001),
 	} {
 		_, failure := adaptor.ParseResponse(c, response(data), info)
 		require.NotNil(t, failure)
@@ -501,6 +505,49 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 	require.NotNil(t, parsed.Immediate)
 	assert.Equal(t, 0.007, parsed.Immediate.UsageFacts["kilochars"])
 	assert.JSONEq(t, `{"characters":7,"sample_rate":24000,"mime_type":"audio/mpeg","audio_chunks":["YWJj","YWJj"]}`, string(parsed.TaskData))
+	// A 10,000-character request can return much more than the normal inline
+	// limit. The billing hook still sees the provider's count, not a byte count.
+	for _, field := range []string{"text", "input", "ssml"} {
+		long, err := decode(map[string]any{"model": name, field: strings.Repeat("字", 10000)})
+		require.NoError(t, err)
+		c.Set("task_request", long.(map[string]any)["requestBody"])
+		reserved, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.Equal(t, float64(20), reserved["kilochars"])
+	}
+	chunk := strings.Repeat("YQAA", 1<<16)
+	large := ready + audio + strings.Repeat(`{"event":"audio","audio":"`+chunk+`"}`+"\n", 33) +
+		`{"event":"alignment","text":"字","words":[{"word":"字","startTime":2,"endTime":2.4}]}` + "\n" + audio
+	for _, ending := range []string{"", withUsage(20001), `{"event":"error"}`, `{"event":"audio","audio":null}` + "\n" + final} {
+		_, failure := adaptor.ParseResponse(c, response(large+ending), info)
+		require.NotNil(t, failure)
+		assert.True(t, failure.NoRetry)
+	}
+	parsed, failure = adaptor.ParseResponse(c, response(large+withUsage(20000)), info)
+	require.Nil(t, failure)
+	stream, ok := parsed.ClientResponse.(io.ReadCloser)
+	require.True(t, ok)
+	defer stream.Close()
+	assert.Equal(t, float64(20), parsed.Immediate.UsageFacts["kilochars"])
+	assert.NotContains(t, string(parsed.TaskData), chunk)
+	var got struct {
+		Chunks     []string `json:"audio_chunks"`
+		Characters int      `json:"characters"`
+		Subtitles  []struct {
+			End int `json:"end_ms"`
+		} `json:"subtitles"`
+	}
+	require.NoError(t, common.DecodeJson(stream, &got))
+	require.Len(t, got.Chunks, 35)
+	assert.Equal(t, "YWJj", got.Chunks[0])
+	for _, data := range got.Chunks[1:34] {
+		require.Equal(t, chunk, data)
+	}
+	assert.Equal(t, "YWJj", got.Chunks[34])
+	assert.Equal(t, 20000, got.Characters)
+	require.Len(t, got.Subtitles, 1)
+	assert.Equal(t, 2400, got.Subtitles[0].End)
+
 }
 
 func TestDoubaoASRPollsStatusHeaderAndMetersRecordingDuration(t *testing.T) {

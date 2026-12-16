@@ -134,7 +134,8 @@ const IMAGE_DATA_URI = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/;
 function responsesOptions(req) {
   const { input, instructions, background, stream, stream_options, metadata, store, previous_response_id,
     conversation, include, tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens,
-    reasoning, text, truncation, user, safety_identifier, prompt_cache_key, temperature, top_p, service_tier, ...options } = req;
+    reasoning, text, truncation, user, safety_identifier, prompt_cache_key, prompt_cache_retention, context_management, top_logprobs,
+    temperature, top_p, service_tier, ...options } = req;
   return options;
 }
 
@@ -807,7 +808,11 @@ export function buildSubmitRequest(ctx) {
   const images = Array.isArray(req.images) ? req.images : [];
   const content = images.map((url) => ({ type: "image_url", image_url: { url } })).concat(metadata.content || []);
   const hasReference = content.some((item) => item && item.type !== "text");
-  if (trimmed(req.prompt) && !content.some((item) => item && item.type === "text")) content.push({ type: "text", text: req.prompt });
+  if (trimmed(req.prompt) && !content.some((item) => item && item.type === "text" && trimmed(item.text))) {
+    const empty = content.findIndex((item) => item && item.type === "text");
+    if (empty >= 0) content[empty] = { ...content[empty], text: req.prompt };
+    else content.push({ type: "text", text: req.prompt });
+  }
   body.content = rewriteDraftTaskContent(content, ctx.originTasks);
   // -1 lets the model pick the length; extractUsage reserves the longest one.
   if (req.seconds !== undefined) body.duration = videoDuration(req.seconds);
@@ -1154,6 +1159,10 @@ protocols.openai_video = {
       req = {};
       const fields = ctx.body.fields || {};
       for (const name of Object.keys(fields)) {
+        if (ctx.path === "/v1/video/generations" && name === "images") {
+          req.images = fields.images;
+          continue;
+        }
         if (fields[name].length > 1) throw new Error(name + " must be provided once");
         req[name] = fields[name][0];
       }

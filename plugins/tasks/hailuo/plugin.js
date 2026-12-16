@@ -163,8 +163,9 @@ function videoOptions(req) {
   const { model, prompt, duration, seconds, size, image, images, input_reference, metadata, metadata_json,
     input, background, stream, stream_options, instructions, store, previous_response_id, conversation, include,
     tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens, reasoning, text, truncation,
-    user, safety_identifier, prompt_cache_key, temperature, top_p, service_tier, ...options } = req;
-  if (metadata !== undefined && !plainObject(metadata)) throw new Error("metadata must be an object");
+    user, safety_identifier, prompt_cache_key, prompt_cache_retention, context_management, top_logprobs,
+    temperature, top_p, service_tier, ...options } = req;
+  if (metadata != null && !plainObject(metadata)) throw new Error("metadata must be an object");
   return { ...metadata, ...options };
 }
 
@@ -861,6 +862,10 @@ protocols.openai_video = {
       req = {};
       const fields = ctx.body.fields || {};
       for (const name of Object.keys(fields)) {
+        if (ctx.path === "/v1/video/generations" && name === "images") {
+          req.images = fields.images;
+          continue;
+        }
         req[name] = first(name);
       }
       for (const file of ctx.body.files || []) {
@@ -916,6 +921,11 @@ protocols.openai_video = {
     } else {
       const image = trimmed(req.input_reference || req.image);
       if (image && !metadata.first_frame_image) metadata.first_frame_image = image;
+    }
+    if (!isH3(comboModel) && req.images !== undefined) {
+      if (!Array.isArray(req.images) || req.images.length > 2) throw new Error("images must be an array of at most two frames");
+      if (req.images.length && !metadata.first_frame_image) metadata.first_frame_image = req.images[0];
+      if (req.images.length > 1 && !metadata.last_frame_image) metadata.last_frame_image = req.images[1];
     }
     const hasImage = isH3(comboModel) ? h3HasVisualContent(h3Content(req)) : hasHailuoImage(req, Boolean(inputReferenceFile));
     validateHailuoCombo(comboModel, seconds, outboundResolution(req, comboModel), hasImage);

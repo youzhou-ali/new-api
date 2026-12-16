@@ -4,6 +4,7 @@ const ASR = "volc.seedasr.auc";
 const DEFAULT_VOICE = "zh_female_vv_uranus_bigtts";
 const DEFAULT_VOICE_V3 = "multi_female_tuanzi_v3_uranus_bigtts";
 const MAX_CHARACTERS = 1000;
+const MAX_V3_CHARACTERS = 10000;
 const MAX_ASR_HOURS = 5;
 
 export const meta = {
@@ -14,7 +15,7 @@ export const meta = {
     en: "Synthesize speech and transcribe recordings with Doubao Speech",
     zh: "使用豆包语音合成语音和转写录音文件",
   },
-  version: "1.4.0",
+  version: "1.5.0",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
@@ -90,9 +91,10 @@ function speechRequest(payload) {
   const text = resolveAlias("text", input, params.text);
   if (text !== undefined) params.text = text;
   if (v3 && text !== undefined && params.ssml !== undefined) throw new Error("use either text or ssml");
+  const limit = v3 ? MAX_V3_CHARACTERS : MAX_CHARACTERS;
   for (const value of [text, params.ssml]) {
-    if (value !== undefined && (typeof value !== "string" || !value.trim() || Array.from(value).length > MAX_CHARACTERS)) {
-      throw new Error("input must contain 1 to 1000 characters");
+    if (value !== undefined && (typeof value !== "string" || !value.trim() || Array.from(value).length > limit)) {
+      throw new Error("input must contain 1 to " + limit + " characters");
     }
   }
   if (text === undefined && params.ssml === undefined) throw new Error("input, text or ssml required");
@@ -261,13 +263,17 @@ export function parseSubmitResponse(ctx, resp) {
     const upstreamId = resp.body && typeof resp.body.task_id === "string" ? resp.body.task_id : ctx.requestBody.requestId;
     return { taskId: upstreamId };
   }
-  if (typeof resp.body !== "string") throw new Error("invalid Doubao speech response");
+  // For long 3.0 streams the host keeps the audio outside the JS heap.
+  // The same events still determine subtitles, terminal status and billing.
+  const spooled = ctx.model === TTS3 && Number.isSafeInteger(resp.body?.audioChunkCount) && resp.body.audioChunkCount > 0;
+  const events = spooled ? resp.body.events : resp.body;
+  if (typeof events !== "string") throw new Error("invalid Doubao speech response");
   const body = ctx.requestBody.body;
   const output = ctx.model === TTS3 ? body.output_format : body.req_params.audio_params;
   const chunks = [];
   const subtitles = [];
   let characters;
-  for (const line of resp.body.split(/\r?\n/)) {
+  for (const line of events.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const part = JSON.parse(line);
     if (ctx.model === TTS3) {
@@ -305,11 +311,12 @@ export function parseSubmitResponse(ctx, resp) {
     if (part.code !== 0) throw new Error("Doubao speech synthesis failed");
     if (typeof part.data === "string" && part.data) chunks.push(part.data);
   }
-  if (!chunks.length || !Number.isInteger(characters) || characters < 0 || characters > MAX_CHARACTERS * (ctx.model === TTS3 ? 2 : 1)) {
+  if ((!spooled && !chunks.length) || !Number.isInteger(characters) || characters < 0 || characters > (ctx.model === TTS3 ? MAX_V3_CHARACTERS * 2 : MAX_CHARACTERS)) {
     throw new Error("Doubao did not return audio and valid character usage");
   }
   const mime = { mp3: "audio/mpeg", wav: "audio/wav", pcm: "audio/pcm", ogg_opus: "audio/ogg" };
-  const taskData = { audio_chunks: chunks, mime_type: mime[output.format], sample_rate: output.sample_rate, characters };
+  const taskData = { mime_type: mime[output.format], sample_rate: output.sample_rate, characters };
+  if (!spooled) taskData.audio_chunks = chunks;
   if (subtitles.length || output.enable_subtitle || body.enable_subtitle) taskData.subtitles = subtitles;
   return {
     taskId: ctx.publicTaskId,

@@ -24,9 +24,31 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Chat, legacy completions and Responses share the same paid-tier policy.
+// Responses includes usage in its terminal event and has no stream_options.
+func passthroughTextBody(storage common.BodyStorage, info *relaycommon.RelayInfo, includeUsage bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if !info.IsMiniMaxOpenAI() {
+		body := common.NewReplayableBodyReader(storage)
+		return body, io.NopCloser(body), nil
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	raw, err = miniMaxRequestBody(raw, includeUsage, info.ChannelOtherSettings.AllowServiceTier)
+	if err != nil {
+		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	body, closer, err := relaycommon.NewOutboundJSONBody(raw)
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	return body, closer, nil
+}
+
 // Keep vendor extensions and message bytes intact. The gateway needs the
 // upstream usage for settlement even when the client hides the usage chunk.
-func miniMaxChatBody(raw []byte, stream, allowTier bool) ([]byte, error) {
+func miniMaxRequestBody(raw []byte, stream, allowTier bool) ([]byte, error) {
 	var err error
 	if !allowTier && gjson.GetBytes(raw, "service_tier").Exists() {
 		raw, err = sjson.DeleteBytes(raw, "service_tier")
@@ -147,24 +169,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				logger.LogDebug(c, "requestBody: %s", debugBytes)
 			}
 		}
-		if info.RelayMode == relayconstant.RelayModeChatCompletions && info.IsMiniMaxOpenAI() {
-			raw, err := storage.Bytes()
-			if err != nil {
-				return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-			}
-			raw, err = miniMaxChatBody(raw, lo.FromPtrOr(request.Stream, false), info.ChannelOtherSettings.AllowServiceTier)
-			if err != nil {
-				return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-			}
-			body, closer, err := relaycommon.NewOutboundJSONBody(raw)
-			if err != nil {
-				return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-			}
-			defer closer.Close()
-			requestBody = body
-		} else {
-			requestBody = common.NewReplayableBodyReader(storage)
+		body, closer, apiErr := passthroughTextBody(storage, info, lo.FromPtrOr(request.Stream, false))
+		if apiErr != nil {
+			return apiErr
 		}
+		defer closer.Close()
+		requestBody = body
 	} else {
 		convertedRequest, err := adaptor.ConvertOpenAIRequest(c, info, request)
 		if err != nil {

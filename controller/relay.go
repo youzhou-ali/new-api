@@ -544,7 +544,7 @@ func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
-) (*taskSubmissionOutcome, *taskdto.TaskError) {
+) (outcome *taskSubmissionOutcome, failure *taskdto.TaskError) {
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
@@ -553,6 +553,11 @@ func executeTaskSubmissionWith(
 	durable := false
 	stage := "start"
 	defer func() {
+		if outcome == nil && result != nil {
+			if stream, ok := result.ClientResponse.(io.ReadCloser); ok {
+				_ = stream.Close()
+			}
+		}
 		if !durable && relayInfo.Billing != nil {
 			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
@@ -640,7 +645,7 @@ func executeTaskSubmissionWith(
 		if usingFallback {
 			decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "system"}
 		} else if relayInfo.OriginModelName == "seed-audio-1.0" && taskErr.UpstreamResponse &&
-			taskErr.StatusCode == http.StatusForbidden && gjson.Get(taskErr.Message, "code").String() == "45000030" {
+			taskErr.StatusCode == http.StatusForbidden && seedAudioResourceDenied(taskErr.Message) {
 			fallback = seedAudioFallback(c, relayInfo, channel.Id, taskErr)
 			decision = service.PolicyDecision{Action: "stop", Reason: "resource_not_granted", Source: "upstream"}
 			if fallback != nil {
@@ -808,6 +813,12 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	if ratiosJSON, err := common.Marshal(otherRatios); err == nil {
 		c.Header("X-New-Api-Other-Ratios", string(ratiosJSON))
 	}
+	if stream, ok := outcome.Result.ClientResponse.(io.ReadCloser); ok {
+		defer stream.Close()
+		diagnostics.present(outcome.Task, "native_presenter")
+		c.DataFromReader(http.StatusOK, -1, "application/json; charset=utf-8", stream, nil)
+		return
+	}
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedRoute); ok && pinned.Plugin != nil && pinned.Route.Render != "" {
 			view, err := service.BuildTaskPluginView(outcome.Task)
@@ -931,6 +942,14 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 		err = errors.New(taskErr.Message)
 	}
 	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+}
+
+func seedAudioResourceDenied(message string) bool {
+	code := gjson.Get(message, "code")
+	if !code.Exists() {
+		code = gjson.Get(message, "header.code")
+	}
+	return code.String() == "45000030"
 }
 
 // Preserve model/group permissions, plugin identity, pins and strict affinity.

@@ -92,6 +92,25 @@ export function buildSubmitRequest(){return {}} export function parseSubmitRespo
 	assert.JSONEq(t, `{"seconds":5}`, recorder.Header().Get("X-New-Api-Other-Ratios"))
 }
 
+func TestPresentTaskSubmissionStreamsAndClosesAudio(t *testing.T) {
+	const payload = `{"audio_chunks":["YWJj"],"characters":20000}`
+	f, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte(payload), 0)
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/doubao/api/v3/tts/unidirectional", nil)
+	presentTaskSubmission(c, &taskSubmissionOutcome{
+		Result: &relay.TaskSubmitResult{ClientResponse: f}, Task: &model.Task{}, RelayInfo: &relaycommon.RelayInfo{},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.JSONEq(t, payload, rec.Body.String())
+	_, err = f.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
+}
+
 func TestPresentTaskSubmissionFallbackUsesPersistedPublicID(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -158,13 +177,18 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_insert_failed", taskErr.Code)
@@ -180,13 +204,18 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
@@ -330,14 +359,19 @@ func TestExecuteTaskSubmissionRefundsCancellationBeforeDurableBarrier(t *testing
 	c.Request = c.Request.WithContext(requestContext)
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		cancel()
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "request_cancelled", taskErr.Code)
@@ -831,7 +865,10 @@ func TestSeedAudioDeniedResourceSwitchesChannelOnce(t *testing.T) {
 			_, failure := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 				info.InitChannelMeta(c)
 				attempts = append(attempts, info.ChannelId)
-				if info.ChannelId == 1 || tc.deniedAgain {
+				if tc.deniedAgain {
+					return nil, service.UpstreamTaskError([]byte(`{"header":{"code":45000030}}`), http.StatusForbidden)
+				}
+				if info.ChannelId == 1 {
 					return nil, service.UpstreamTaskError([]byte(`{"code":45000030,"message":"requested resource not granted"}`), http.StatusForbidden)
 				}
 				return &relay.TaskSubmitResult{Platform: "seed-audio", UpstreamTaskID: "accepted", Quota: 123}, nil

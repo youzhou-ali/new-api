@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -512,6 +513,7 @@ func (a *TaskAdaptor) discardsImmediateResult(c *gin.Context) bool {
 func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (_ *channel.TaskSubmitResponse, taskErr *dto.TaskError) {
 	started := time.Now()
 	var responseBody any
+	var audio *os.File
 	var err error
 	streaming := a.submit != nil && a.submit.ResponseType == "sse"
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -519,9 +521,13 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	discardsResult := a.discardsImmediateResult(c)
 	// The provider has already synthesized this inline audio. Retrying a
 	// rejected or oversized result can charge the same synthesis twice.
-	inlineSpeech := discardsResult && a.plugin.Meta.Key == "doubao-speech" && resp.StatusCode/100 == 2
+	inlineAudio := discardsResult && resp.StatusCode/100 == 2 && (a.plugin.Meta.Key == "doubao-speech" || a.plugin.Meta.Key == "seed-audio")
+	inlineSpeech := inlineAudio && a.plugin.Meta.Key == "doubao-speech"
 	defer func() {
-		if (acceptedStream || inlineSpeech) && taskErr != nil {
+		if audio != nil {
+			_ = audio.Close()
+		}
+		if (acceptedStream || inlineAudio) && taskErr != nil {
 			taskErr.NoRetry = true
 		}
 	}()
@@ -533,6 +539,8 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		// upstream may already have performed billable work.
 		defer resp.Body.Close()
 		responseBody, err = a.readSubmitEvents(c.Request.Context(), resp, a.submitContext(c, info))
+	} else if inlineSpeech && info.OriginModelName == "doubao-seed-tts-3.0" {
+		responseBody, audio, err = readSeedSpeech(c.Request.Context(), resp.Body)
 	} else {
 		limit := maxTaskPluginPersistedJSONBytes
 		if inlineSpeech {
@@ -611,6 +619,17 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		UpstreamTaskID: parsed.TaskID,
 		TaskData:       taskData,
 		PluginState:    pluginState,
+	}
+	if audio != nil {
+		// The native speech presenter returns task.data unchanged. Finish
+		// the JSON now but transfer ownership only for a validated success.
+		if parsed.Immediate == nil || parsed.Immediate.Status != model.TaskStatusSuccess {
+			return nil, service.TaskErrorWrapperLocal(errors.New("invalid speech result"), "plugin_submit_response_invalid", http.StatusBadGateway)
+		}
+		if err = finishSeedSpeech(audio, taskData); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_invalid", http.StatusBadGateway)
+		}
+		response.ClientResponse, audio = audio, nil
 	}
 	logger.LogDebug(c, "task_plugin subsystem=adaptor event=parse_submit_complete plugin=%q status=%d task_data_bytes=%d immediate=%t elapsed_ms=%d",
 		a.plugin.Meta.Key, resp.StatusCode, len(taskData), parsed.Immediate != nil, time.Since(started).Milliseconds())

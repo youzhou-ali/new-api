@@ -70,7 +70,9 @@ curl --fail-with-body --silent --show-error \
 
 ## 用指定音色朗读文本
 
-`input` 最多 1,000 字符。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。默认输出为 24 kHz MP3，逐片解码 Base64 后按顺序拼接。也支持 `pcm`、`ogg_opus`（48 kHz）和仅 2.0 支持的 `wav`。处理 WAV 时请检查每片的文件头，避免直接拼接多个文件头。整份 JSON 上限 8 MiB，48 kHz 单声道 16 位 PCM 在约 65 秒时就可能超限。长文请用压缩格式并分段。
+Seed TTS 3.0 的 `input`、`text` 或 `ssml` 单次最多 10,000 个 Unicode 字符，2.0 仍为 1,000 个。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。默认输出为 24 kHz MP3，逐片解码 Base64 后按顺序拼接。也支持 `pcm`、`ogg_opus`（48 kHz）和仅 2.0 支持的 `wav`。处理 WAV 时请检查每片的文件头，避免直接拼接多个文件头。
+
+3.0 长音频的 Base64 分片由中转站在临时文件中按顺序缓冲，合成和结算完成后返回，随请求释放。上游整条响应上限 1 GiB，字幕等元数据上限 8 MiB。2.0 的 JSON 响应上限仍为 8 MiB。长文建议优先用 MP3 或 Opus，并给客户端留足合成及下载时间。公网入口对此接口的读取超时为 30 分钟。
 
 - [2.0](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) 默认音色为 Vivi（`zh_female_vv_uranus_bigtts`）。
 - [3.0](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming?lang=zh) 默认音色为团子（`multi_female_tuanzi_v3_uranus_bigtts`）。`language_code` 默认为 `auto`，普通话用 `zh`（中转站也接受 `zh-CN`），方言使用完整代码，例如四川话用 `zh-CN-x-sichuan`。详见[语种表](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-language-support?lang=zh)。语速映射到 0.5–2.0 倍。下例请求体换成 `{"model":"doubao-seed-tts-3.0","input":"你好，世界！"}` 即可调用。

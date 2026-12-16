@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
@@ -414,7 +415,7 @@ func TestMiniMaxNativeChannelPassThrough(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, tc.base)
 		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
-		info := &RelayInfo{RelayFormat: tc.format}
+		info := &RelayInfo{RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions}
 		info.InitChannelMeta(c)
 		assert.Equal(t, tc.want, info.ChannelSetting.PassThroughBodyEnabled, "%s %s", tc.base, tc.format)
 	}

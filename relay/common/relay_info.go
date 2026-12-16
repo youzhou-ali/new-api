@@ -326,12 +326,12 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
 
-	// MiniMax's OpenAI endpoint accepts native chat bodies. Claude and Gemini
-	// clients reach that same endpoint through the OpenAI adaptor and still
-	// need protocol conversion, even when the channel passes chat bodies through.
-	if channelMeta.ChannelSetting.PassThroughBodyEnabled && channelMeta.IsMiniMaxOpenAI() &&
-		(info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini) {
-		channelMeta.ChannelSetting.PassThroughBodyEnabled = false
+	// Only enable raw MiniMax requests on native endpoints that also apply
+	// the paid-tier policy. Claude and Gemini bodies still need conversion.
+	if channelMeta.ChannelSetting.PassThroughBodyEnabled && channelMeta.IsMiniMaxOpenAI() {
+		channelMeta.ChannelSetting.PassThroughBodyEnabled =
+			(info.RelayFormat == types.RelayFormatOpenAI && (info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions)) ||
+				(info.RelayFormat == types.RelayFormatOpenAIResponses && info.RelayMode == relayconstant.RelayModeResponses)
 	}
 
 	if channelType == constant.ChannelTypeAdvancedCustom &&
