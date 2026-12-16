@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -318,10 +320,16 @@ type speakerTransport func(*http.Request) (*http.Response, error)
 
 func (f speakerTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// The in-memory limiter retains counters across repeated runs of this test.
+var speakerTestUsers atomic.Int64
+
 func TestDoubaoSpeakers(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
-	user := model.User{Username: "speaker-user", Group: "default", Status: common.UserStatusEnabled, Quota: 100}
+	user := model.User{
+		Id: 7300000 + int(speakerTestUsers.Add(1)), Username: "speaker-user",
+		Group: "default", Status: common.UserStatusEnabled, Quota: 100,
+	}
 	require.NoError(t, model.DB.Create(&user).Error)
 	tokens := []model.Token{
 		{UserId: user.Id, Key: "speakerkey", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "seed-tts-2.0"},
@@ -442,6 +450,18 @@ func TestDoubaoSpeakers(t *testing.T) {
 	for key, status := range map[string]int{"": 401, "unknown": 401, "restricted": 403, "empty": 403, "disabled": 401, "expired": 401} {
 		request(engine, key, list, status)
 	}
+	t.Run("model rate limit applies on cache hits", func(t *testing.T) {
+		enabled, minutes, groups := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes, setting.ModelRequestRateLimitGroup
+		t.Cleanup(func() {
+			setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = enabled, minutes
+			setting.ModelRequestRateLimitGroup = groups
+		})
+		setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
+		setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {1, 0}}
+		request(engine, "speakerkey", list, http.StatusOK)
+		request(engine, "speakerkey", list, http.StatusTooManyRequests)
+	})
+
 	http.DefaultTransport = speakerTransport(func(*http.Request) (*http.Response, error) {
 		return nil, context.DeadlineExceeded
 	})
@@ -460,6 +480,12 @@ func TestDoubaoSpeakers(t *testing.T) {
 	assert.Zero(t, after.UsedQuota)
 	require.NoError(t, model.DB.First(&user, user.Id).Error)
 	assert.Equal(t, 100, user.Quota)
+
+	// Only the model lookup should fail. Token authentication still succeeds.
+	require.NoError(t, model.DB.Migrator().DropTable(&model.Channel{}))
+	failedLookup := request(engine, "speakerkey", list, http.StatusInternalServerError)
+	assert.Contains(t, failedLookup, "database_error")
+	assert.NotContains(t, failedLookup, "ad-Voice")
 }
 
 func TestSpeakerCatalogExpiry(t *testing.T) {
