@@ -394,32 +394,58 @@ func TestMiniMaxChatPassThroughPreservesRequestBytes(t *testing.T) {
 func TestMiniMaxRejectsAmbiguousBillingOptions(t *testing.T) {
 	for _, raw := range []string{
 		`{"service_tier":"default","service_tier":"priority"}`,
+		`{"Service_Tier":"priority"}`,
+		`{"service_tier":"default","SERVICE_TIER":"priority"}`,
 		`{"stream_options":{},"stream_options":{"include_usage":false}}`,
+		`{"Stream_Options":{"include_usage":false}}`,
+		`{"stream_options":{"Include_Usage":false}}`,
 		`{"stream_options":{"include_usage":true,"include_usage":false}}`,
 	} {
-		_, err := miniMaxRequestBody([]byte(raw), true, false)
+		_, err := miniMaxRequestBody([]byte(raw), relayconstant.RelayModeChatCompletions, true, false)
 		require.Error(t, err)
 	}
 }
 
 func TestMiniMaxResponsesPreservesExtensionsAndFiltersPriority(t *testing.T) {
-	const prefix = `{"model":"MiniMax-M3","input":"ok","stream":true,"ext":{"service_tier":"keep","vendor":false}`
-	payload := prefix + `,"service_tier":"priority"}`
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
-	c.Request.Header.Set("Content-Type", "application/json")
-	defer common.CleanupBodyStorage(c)
-	common.SetContextKey(c, constant.ContextKeyOriginalModel, "MiniMax-M3")
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.minimax.cn")
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
-	var request dto.OpenAIResponsesRequest
-	require.NoError(t, common.UnmarshalJsonStr(payload, &request))
-	info := relaycommon.GenRelayInfoResponses(c, &request)
-	_, body, closer, apiErr := PrepareResponsesRequest(c, info, &request)
-	require.Nil(t, apiErr)
-	defer closer.Close()
-	got, err := io.ReadAll(body)
-	require.NoError(t, err)
-	assert.Equal(t, prefix+"}", string(got))
+	const prefix = `{"model":"MiniMax-M3","input":"ok","stream":true,"ext":{"service_tier":"keep","vendor":false,"background":true}`
+	for _, tc := range []struct {
+		name, fields, want string
+		reject             bool
+	}{
+		{name: "standard", fields: `,"service_tier":"priority"`},
+		{name: "synchronous", fields: `,"background":false`, want: `,"background":false`},
+		{name: "queued", fields: `,"background":true`, reject: true},
+		{name: "ambiguous", fields: `,"background":false,"background":true`, reject: true},
+		{name: "alternate spelling", fields: `,"Background":true`, reject: true},
+		{name: "mixed case tier", fields: `,"Service_Tier":"priority"`, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := prefix + tc.fields + "}"
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
+			c.Request.Header.Set("Content-Type", "application/json")
+			defer common.CleanupBodyStorage(c)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "MiniMax-M3")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.minimax.cn")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+			var request dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(payload, &request))
+			info := relaycommon.GenRelayInfoResponses(c, &request)
+			_, body, closer, apiErr := PrepareResponsesRequest(c, info, &request)
+			if closer != nil {
+				defer closer.Close()
+			}
+			if tc.reject {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Nil(t, body)
+				return
+			}
+			require.Nil(t, apiErr)
+			got, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.Equal(t, prefix+tc.want+"}", string(got))
+		})
+	}
 }

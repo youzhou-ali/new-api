@@ -35,7 +35,7 @@ func passthroughTextBody(storage common.BodyStorage, info *relaycommon.RelayInfo
 	if err != nil {
 		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
-	raw, err = miniMaxRequestBody(raw, includeUsage, info.ChannelOtherSettings.AllowServiceTier)
+	raw, err = miniMaxRequestBody(raw, info.RelayMode, includeUsage, info.ChannelOtherSettings.AllowServiceTier)
 	if err != nil {
 		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -48,7 +48,7 @@ func passthroughTextBody(storage common.BodyStorage, info *relaycommon.RelayInfo
 
 // Keep vendor extensions and message bytes intact. The gateway needs the
 // upstream usage for settlement even when the client hides the usage chunk.
-func miniMaxRequestBody(raw []byte, stream, allowTier bool) ([]byte, error) {
+func miniMaxRequestBody(raw []byte, mode int, stream, allowTier bool) ([]byte, error) {
 	var err error
 	if !allowTier && gjson.GetBytes(raw, "service_tier").Exists() {
 		raw, err = sjson.DeleteBytes(raw, "service_tier")
@@ -56,29 +56,38 @@ func miniMaxRequestBody(raw []byte, stream, allowTier bool) ([]byte, error) {
 			return nil, fmt.Errorf("invalid service_tier")
 		}
 	}
-	if !stream {
-		return raw, nil
+	if stream {
+		raw, err = sjson.SetBytes(raw, "stream_options.include_usage", true)
+		if err != nil {
+			return nil, err
+		}
 	}
-	raw, err = sjson.SetBytes(raw, "stream_options.include_usage", true)
-	if err != nil {
-		return nil, err
-	}
-	// Reject ambiguous duplicate controls instead of letting the upstream
-	// and the gateway use different occurrences for the same request.
+	// Inspect every occurrence, including case variants. A queued Response
+	// can finish after settlement and we cannot collect its usage later.
 	options, usage := 0, 0
 	gjson.ParseBytes(raw).ForEach(func(k, v gjson.Result) bool {
-		if k.Str == "stream_options" {
+		switch {
+		case strings.EqualFold(k.Str, "service_tier") && k.Str != "service_tier":
+			err = fmt.Errorf("invalid service_tier")
+		case mode == relayconstant.RelayModeResponses && strings.EqualFold(k.Str, "background"):
+			if v.Type != gjson.False && v.Type != gjson.Null {
+				err = fmt.Errorf("MiniMax Responses does not support background execution on this relay")
+			}
+		case stream && strings.EqualFold(k.Str, "stream_options"):
 			options++
 			v.ForEach(func(key, value gjson.Result) bool {
-				if key.Str == "include_usage" {
+				if strings.EqualFold(key.Str, "include_usage") {
 					usage++
 				}
 				return true
 			})
 		}
-		return true
+		return err == nil
 	})
-	if options != 1 || usage != 1 {
+	if err != nil {
+		return nil, err
+	}
+	if stream && (options != 1 || usage != 1) {
 		return nil, fmt.Errorf("invalid stream_options")
 	}
 	return raw, nil
