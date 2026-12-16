@@ -39,10 +39,10 @@ func (query speakerQuery) matches(s service.Speaker) bool {
 		slices.ContainsFunc(s.Categories, contains) || slices.ContainsFunc(s.Tags, contains)
 }
 
-func canListSpeakers(c *gin.Context) (bool, error) {
+func canListSpeakers(c *gin.Context, modelName string) (bool, error) {
 	if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
 		allowed, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
-		if !middleware.TokenModelLimitAllows(allowed, service.SeedTTSModel) {
+		if !middleware.TokenModelLimitAllows(allowed, modelName) {
 			return false, nil
 		}
 	}
@@ -59,15 +59,20 @@ func canListSpeakers(c *gin.Context) (bool, error) {
 			return false, nil
 		}
 	}
-	owners, err := model.GetPreferredModelOwnerChannelTypes([]string{service.SeedTTSModel}, groups.ownerGroups)
-	_, enabled := owners[service.SeedTTSModel]
+	owners, err := model.GetPreferredModelOwnerChannelTypes([]string{modelName}, groups.ownerGroups)
+	_, enabled := owners[modelName]
 	return enabled, err
 }
 
 // DoubaoSpeakers uses the relay token's model permissions without creating a
 // synthesis task, reserving quota or forwarding the caller's key upstream.
 func DoubaoSpeakers() gin.HandlerFunc {
-	catalog := service.NewSpeakerCatalog(os.Getenv("VOLCENGINE_SPEECH_ACCESS_KEY_ID"), os.Getenv("VOLCENGINE_SPEECH_SECRET_ACCESS_KEY"))
+	accessKey, secretKey := os.Getenv("VOLCENGINE_SPEECH_ACCESS_KEY_ID"), os.Getenv("VOLCENGINE_SPEECH_SECRET_ACCESS_KEY")
+	// ListSpeakers uses a different resource ID than the 3.0 synthesis API.
+	catalogs := map[string]*service.SpeakerCatalog{
+		service.SeedTTSModel:  service.NewSpeakerCatalog(accessKey, secretKey, service.SeedTTSModel),
+		service.SeedTTS3Model: service.NewSpeakerCatalog(accessKey, secretKey, service.SeedTTS3ResourceID),
+	}
 	return func(c *gin.Context) {
 		query := speakerQuery{Page: 1, Limit: 20}
 		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
@@ -76,13 +81,13 @@ func DoubaoSpeakers() gin.HandlerFunc {
 			return
 		}
 		if err != nil || c.ContentType() != gin.MIMEJSON || common.Unmarshal(body, &query) != nil ||
-			query.Model != service.SeedTTSModel || query.Page < 1 || query.Limit < 1 || query.Limit > 100 ||
+			catalogs[query.Model] == nil || query.Page < 1 || query.Limit < 1 || query.Limit > 100 ||
 			(query.Gender != "" && query.Gender != "male" && query.Gender != "female") {
 			respondPluginProtocolError(c, http.StatusBadRequest, "invalid_request", i18n.T(c, i18n.MsgSpeakersInvalidRequest))
 			return
 		}
 
-		allowed, err := canListSpeakers(c)
+		allowed, err := canListSpeakers(c, query.Model)
 		if err != nil {
 			respondPluginProtocolError(c, http.StatusInternalServerError, "database_error", i18n.T(c, i18n.MsgDatabaseError))
 			return
@@ -92,7 +97,7 @@ func DoubaoSpeakers() gin.HandlerFunc {
 			return
 		}
 
-		speakers, err := catalog.List(c.Request.Context())
+		speakers, err := catalogs[query.Model].List(c.Request.Context())
 		if err != nil {
 			switch {
 			case errors.Is(err, context.Canceled):

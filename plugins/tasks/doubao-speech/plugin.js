@@ -1,6 +1,8 @@
 const TTS = "seed-tts-2.0";
+const TTS3 = "doubao-seed-tts-3.0";
 const ASR = "volc.seedasr.auc";
 const DEFAULT_VOICE = "zh_female_vv_uranus_bigtts";
+const DEFAULT_VOICE_V3 = "multi_female_tuanzi_v3_uranus_bigtts";
 const MAX_CHARACTERS = 1000;
 const MAX_ASR_HOURS = 5;
 
@@ -9,18 +11,19 @@ export const meta = {
   key: "doubao-speech",
   name: "Doubao Speech",
   description: {
-    en: "Synthesize speech and transcribe recordings with Doubao Speech 2.0",
-    zh: "使用豆包语音 2.0 合成语音和转写录音文件",
+    en: "Synthesize speech and transcribe recordings with Doubao Speech",
+    zh: "使用豆包语音合成语音和转写录音文件",
   },
-  version: "1.1.2",
+  version: "1.2.0",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
-  models: [TTS, ASR],
+  allowedHosts: ["voice.cn-beijing.volces.com"],
+  models: [TTS, TTS3, ASR],
   fetchMode: "per_task",
   usageProfiles: [
     {
-      models: [TTS],
+      models: [TTS, TTS3],
       schema: { kilochars: { type: "number", unit: "count", unitLabel: { en: "1,000 characters", zh: "千字符" }, description: { en: "Speech synthesis unit price", zh: "语音合成单价" } } },
       examples: [{ label: "100 characters", facts: { kilochars: 0.1 } }],
     },
@@ -31,31 +34,40 @@ export const meta = {
     },
   ],
   routes: [
-    { method: "POST", path: "/doubao/api/v3/tts/unidirectional", type: "submit", decode: "speak", render: "speech", models: [TTS], retainResult: false },
+    { method: "POST", path: "/doubao/api/v3/tts/unidirectional", type: "submit", decode: "speak", render: "speech", models: [TTS, TTS3], retainResult: false },
     { method: "POST", path: "/doubao/api/v3/auc/bigmodel/submit", type: "submit", decode: "transcribe", render: "transcription", models: [ASR] },
     { method: "GET", path: "/doubao/api/v3/auc/bigmodel/tasks/:task_id", type: "query", taskIdParam: "task_id", render: "transcription" },
   ],
 };
 
-function requestBody(ctx, model) {
+function requestBody(ctx, ...models) {
   const body = ctx.body.kind === "json" ? ctx.body.value : null;
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("JSON object required");
-  if (body.model !== model) throw new Error("model must be " + model);
+  if (!models.includes(body.model)) throw new Error("model must be " + models.join(" or "));
   return body;
 }
 
 export const native = {
   speak(ctx) {
-    const body = requestBody(ctx, TTS);
+    const body = requestBody(ctx, TTS, TTS3);
+    const v3 = body.model === TTS3;
     const text = body.input;
     if (typeof text !== "string" || !text.trim() || Array.from(text).length > MAX_CHARACTERS) {
       throw new Error("input must contain 1 to 1000 characters");
     }
-    const speaker = body.voice === undefined ? DEFAULT_VOICE : body.voice;
-    if (typeof speaker !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(speaker)) throw new Error("invalid voice ID");
+    const speaker = body.voice === undefined ? (v3 ? DEFAULT_VOICE_V3 : DEFAULT_VOICE) : body.voice;
+    const voicePattern = v3 ? /^[A-Za-z0-9_\p{Script=Han}-]{1,100}$/u : /^[A-Za-z0-9_-]{1,100}$/;
+    if (typeof speaker !== "string" || !voicePattern.test(speaker)) throw new Error("invalid voice ID");
     const speechRate = body.speech_rate === undefined ? 0 : body.speech_rate;
     if (!Number.isInteger(speechRate) || speechRate < -50 || speechRate > 100) throw new Error("speech_rate must be an integer from -50 to 100");
-    return { kind: "submit", model: TTS, action: "synthesize_speech", requestBody: { text, speaker, speechRate } };
+    const requestBodyData = { text, speaker, speechRate };
+    if (v3 && body.language_code !== undefined) {
+      if (typeof body.language_code !== "string" || !/^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,12}){0,4})$/.test(body.language_code)) {
+        throw new Error("invalid language_code");
+      }
+      requestBodyData.languageCode = body.language_code;
+    }
+    return { kind: "submit", model: body.model, action: "synthesize_speech", requestBody: requestBodyData };
   },
   speech(_ctx, task) { return task.data; },
   transcribe(ctx) {
@@ -100,6 +112,20 @@ function headers(ctx, model, requestId) {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
+  if (ctx.model === TTS3) {
+    // Keep custom channel endpoints intact. Only the official default host changes for 3.0.
+    const base = ctx.baseUrl === meta.baseUrl ? "https://voice.cn-beijing.volces.com" : ctx.baseUrl;
+    return {
+      url: base + "/api/v3/text-to-speech/" + encodeURIComponent(req.speaker) + "/streaming",
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Api-Key": ctx.apiKey, "X-Request-Id": utils.uuid() },
+      body: {
+        model_id: TTS3, text: req.text, language_code: req.languageCode || "auto",
+        output_format: { format: "mp3", sample_rate: 24000 },
+        voice_settings: { speed: (100 + req.speechRate) / 100 },
+      },
+    };
+  }
   if (ctx.model === TTS) {
     return {
       url: ctx.baseUrl + "/api/v3/tts/unidirectional",
@@ -123,7 +149,15 @@ function asrCode(resp) {
   return String(Array.isArray(value) ? value[0] : value);
 }
 
+// TTS 3.0 bills input characters. Its JSONL final event has no usage.text_words.
+function v3Characters(text) {
+  let units = 0;
+  for (const ch of text) units += /\p{Script=Han}/u.test(ch) ? 2 : 1;
+  return units;
+}
+
 export function extractUsage(ctx) {
+  if (ctx.model === TTS3) return { kilochars: v3Characters(ctx.requestBody.text) / 1000 };
   if (ctx.model === TTS) return { kilochars: Array.from(ctx.requestBody.text).length / 1000 };
   return { hours: MAX_ASR_HOURS };
 }
@@ -140,6 +174,20 @@ export function parseSubmitResponse(ctx, resp) {
   for (const line of resp.body.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const part = JSON.parse(line);
+    if (ctx.model === TTS3) {
+      if (part.event === "ready" || part.event === "alignment") continue;
+      if (part.event === "audio" && typeof part.audio === "string" && part.audio) {
+        chunks.push(part.audio);
+        continue;
+      }
+      if (part.event === "final" && part.is_final === true && part.reason === "TTS_STREAM_FINAL_REASON_CLOSED") {
+        // Some successful streams omit usage. Keep the reservation in that case.
+        characters = part.usage && part.usage.characters !== undefined
+          ? part.usage.characters : v3Characters(ctx.requestBody.text);
+        break;
+      }
+      throw new Error("Doubao TTS 3.0 synthesis failed");
+    }
     if (part.code === 20000000) {
       characters = part.usage && part.usage.text_words;
       break;
@@ -147,7 +195,7 @@ export function parseSubmitResponse(ctx, resp) {
     if (part.code !== 0) throw new Error("Doubao speech synthesis failed");
     if (typeof part.data === "string" && part.data) chunks.push(part.data);
   }
-  if (!chunks.length || !Number.isInteger(characters) || characters < 0 || characters > MAX_CHARACTERS) {
+  if (!chunks.length || !Number.isInteger(characters) || characters < 0 || characters > MAX_CHARACTERS * (ctx.model === TTS3 ? 2 : 1)) {
     throw new Error("Doubao did not return audio and valid character usage");
   }
   return {
@@ -186,7 +234,7 @@ function validDuration(body) {
 
 export function extractUsageOnComplete(ctx, result, body) {
   if (result.status !== "SUCCESS") return {};
-  if (ctx.model === TTS) return { kilochars: body.characters / 1000 };
+  if (ctx.model === TTS || ctx.model === TTS3) return { kilochars: body.characters / 1000 };
   if (validDuration(body)) return { hours: body.audio_info.duration / 3600000 };
   return {};
 }

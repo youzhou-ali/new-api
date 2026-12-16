@@ -7,8 +7,8 @@
 | 用途 | 模型 ID | 方法和路径 | 响应 |
 | --- | --- | --- | --- |
 | 语音、音效与配乐生成 | `seed-audio-1.0` | `POST /doubao/api/v3/tts/create` | JSON，含下载 URL 和生成时长 |
-| 查询朗读音色 | `seed-tts-2.0` | `POST /doubao/api/v3/tts/speakers` | JSON，含筛选后的总数和当前页音色 |
-| 文本转语音 | `seed-tts-2.0` | `POST /doubao/api/v3/tts/unidirectional` | JSON，含按顺序排列的 MP3 分片 |
+| 查询朗读音色 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/speakers` | JSON，含筛选后的总数和当前页音色 |
+| 文本转语音 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/unidirectional` | JSON，含按顺序排列的 MP3 分片 |
 | 提交录音转写 | `volc.seedasr.auc` | `POST /doubao/api/v3/auc/bigmodel/submit` | JSON，含 PackAPI 任务 ID |
 | 查询录音转写 | `volc.seedasr.auc` | `GET /doubao/api/v3/auc/bigmodel/tasks/{id}` | JSON，含状态、转写文本和分句时间戳 |
 
@@ -50,7 +50,7 @@ curl --fail-with-body --silent --show-error \
   "${PACKAPI_BASE_URL}/doubao/api/v3/tts/speakers"
 ```
 
-仅 `model` 必填，当前只支持 `seed-tts-2.0`。省略筛选条件时分页列出全部在线音色。请求体最多 8 KiB。多个条件同时生效。
+仅 `model` 必填。2.0 用 `seed-tts-2.0`，3.0 用 `doubao-seed-tts-3.0`。两版目录和模型权限独立。查询 3.0 中文音色可传 `{"model":"doubao-seed-tts-3.0","language":"zh"}`。省略筛选条件时分页列出全部在线音色。请求体最多 8 KiB。多个条件同时生效。
 
 | 字段 | 规则 |
 | --- | --- |
@@ -62,11 +62,14 @@ curl --fail-with-body --silent --show-error \
 
 返回 `model`、`total`（筛选后总数）、`page`、`limit` 和 `speakers`。每项含 `voice`、`name`、`gender`、`age`、`description`、`categories`、`tags`、`languages`、`emotions` 和 `trial_url`。将 `voice` 原样传入朗读接口。试听地址由上游提供，访问时不要携带中转站 Key。空结果返回 `speakers: []`。目录说明模型支持的音色，具体合成权限以语音渠道为准。
 
-中转站进程通过 `VOLCENGINE_SPEECH_ACCESS_KEY_ID` 和 `VOLCENGINE_SPEECH_SECRET_ACCESS_KEY` 读取具备 [ListSpeakers](https://api.volcengine.com/api-docs/view?action=ListSpeakers&serviceCode=speech_saas_prod&version=2025-05-20) 权限的 IAM Access Key。只在服务端配置，轮换时按[部署手册](../ops/cube-relay/README.md#豆包音色目录)重新创建中转站容器。每个进程按该账号缓存完整的 Seed TTS 2.0 目录一小时，按需刷新。刷新失败后 15 秒内返回同一错误，避免短时间反复查询上游。缺少凭证返回 503，查询失败返回 502，超时返回 504，均不影响原有朗读和转写。
+中转站进程通过 `VOLCENGINE_SPEECH_ACCESS_KEY_ID` 和 `VOLCENGINE_SPEECH_SECRET_ACCESS_KEY` 读取具备 [ListSpeakers](https://api.volcengine.com/api-docs/view?action=ListSpeakers&serviceCode=speech_saas_prod&version=2025-05-20) 权限的 IAM Access Key。只在服务端配置，轮换时按[部署手册](../ops/cube-relay/README.md#豆包音色目录)重新创建中转站容器。每个进程按账号和模型分别缓存完整目录一小时，按需刷新。刷新失败后 15 秒内返回同一错误，避免短时间反复查询上游。缺少凭证返回 503，查询失败返回 502，超时返回 504，均不影响原有朗读和转写。
 
 ## 用指定音色朗读文本
 
-`input` 为待朗读文本，最多 1,000 字符。`voice` 默认 `zh_female_vv_uranus_bigtts`，可使用音色查询返回的完整 ID，保留其中的连字符和下划线。`speech_rate` 为可选整数，范围 −50 至 100，默认 0。PackAPI 等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。当前输出为 24 kHz MP3，将每个分片单独解码为二进制，再按顺序拼接。`characters` 是豆包实际计费字符数，直接来自完成帧的 `usage.text_words`。 [音色列表](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh) · [豆包 TTS 接口](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh)
+`input` 最多 1,000 字符。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。输出为 24 kHz MP3，将每个分片单独解码为二进制，再按顺序拼接。
+
+- [2.0](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) 默认音色为 Vivi（`zh_female_vv_uranus_bigtts`）。
+- [3.0](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming?lang=zh) 默认音色为团子（`multi_female_tuanzi_v3_uranus_bigtts`）。`language_code` 默认为 `auto`，可传 `zh-CN` 等语种或方言代码。语速映射到 0.5–2.0 倍。下例请求体换成 `{"model":"doubao-seed-tts-3.0","input":"你好，世界！"}` 即可调用。
 
 ```bash
 curl --fail-with-body --silent --show-error \
@@ -85,7 +88,7 @@ Path("speech.mp3").write_bytes(b"".join(base64.b64decode(c) for c in speech["aud
 PY
 ```
 
-以下音色均用当前豆包语音 Key 直连合成验证。风格按官方音色库的场景整理。 [豆包官方音色库](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)
+以下 2.0 音色均用当前豆包语音 Key 直连合成验证。风格按官方音色库的场景整理。 [豆包官方音色库](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)
 
 | `voice` | 名称 | 性别 | 场景 |
 | --- | --- | --- | --- |
@@ -138,7 +141,7 @@ curl --fail-with-body --silent --show-error \
 
 ## 计费和错误
 
-查询音色不扣费。合成、生成和转写按中转站当前模型价格及调用分组结算，可在中转后台查看。Seed TTS 2.0 按上游实际计费字符数 `usage.text_words` 结算，音色 ID 不参与定价。Seed Audio 1.0 按 `original_duration` 秒数结算。录音转写按 5 小时上限预留额度，成功后按 `audio_info.duration` 毫秒数结算并退还差额，失败任务退款。
+查询音色不扣费。合成、生成和转写按中转站当前模型价格及调用分组结算，可在中转后台查看。Seed TTS 2.0 按上游实际计费字符数 `usage.text_words` 结算，音色 ID 不参与定价。Seed TTS 3.0 按[火山计费规则](https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh)预估，汉字计 2 个字符，其余每个字符计 1。默认价为每万计费字符 1.50 元，按 7.30 元兑 1 美元折算。成功后优先按完成帧的 `usage.characters` 结算，未返回用量时沿用预估值。Seed Audio 1.0 按 `original_duration` 秒数结算。录音转写按 5 小时上限预留额度，成功后按 `audio_info.duration` 毫秒数结算并退还差额，失败任务退款。
 
 提交失败时检查 HTTP 状态和 JSON `error`。处理成功的异步任务以查询响应的 `status` 为准。排查时记录 PackAPI 请求 ID 和任务 ID，避免记录 API Key、带签名的素材地址或完整 Base64 音频。
 

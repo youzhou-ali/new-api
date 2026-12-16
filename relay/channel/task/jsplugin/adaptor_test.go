@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -179,6 +180,109 @@ func TestDoubaoSpeechReturnsInlineMP3AndMetersProviderCharacters(t *testing.T) {
 	assert.Equal(t, "audio/mpeg", data.MIMEType)
 	require.Len(t, data.AudioChunks, 1)
 	assert.Len(t, data.AudioChunks[0], len(chunk))
+}
+
+func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
+	const name = "doubao-seed-tts-3.0"
+	const path = "/doubao/api/v3/tts/unidirectional"
+	source, err := plugins.Source("doubao-speech")
+	require.NoError(t, err)
+	registry := pluginruntime.NewRegistry()
+	plugin, err := registry.RegisterFactory(source, pluginruntime.Options{Key: "doubao-speech"})
+	require.NoError(t, err)
+	generation := registry.Generation()
+	binding, found := generation.LookupDeclaredRoute(http.MethodPost, path)
+	require.True(t, found)
+	require.Contains(t, binding.Route.Models, name)
+	decode := func(body map[string]any) (any, error) {
+		return plugin.Engine.CallPath(t.Context(), "native", []string{binding.Route.Decode}, map[string]any{
+			"body": map[string]any{"kind": "json", "value": body},
+		})
+	}
+	for _, invalid := range []map[string]any{
+		{"model": name, "input": "a", "voice": "../other"},
+		{"model": name, "input": "a", "voice": "a%2Fb"},
+		{"model": name, "input": "a", "speech_rate": 101},
+		{"model": name, "input": strings.Repeat("字", 1001)},
+		{"model": name, "input": "a", "language_code": "not a language"},
+	} {
+		_, err := decode(invalid)
+		require.Error(t, err)
+	}
+	defaultVoice, err := decode(map[string]any{"model": name, "input": "test"})
+	require.NoError(t, err)
+	raw, err := common.Marshal(defaultVoice)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "multi_female_tuanzi_v3_uranus_bigtts")
+
+	const voice = "ICL_uranus_female_guanhuaifuwu_女93_tob_v3"
+	decoded, err := decode(map[string]any{"model": name, "input": "你好，A😀", "voice": voice, "speech_rate": -15, "language_code": "zh-CN"})
+	require.NoError(t, err)
+	raw, err = common.Marshal(decoded)
+	require.NoError(t, err)
+	var submission struct {
+		Model       string
+		RequestBody map[string]any
+	}
+	require.NoError(t, common.Unmarshal(raw, &submission))
+	require.Equal(t, name, submission.Model)
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin,
+			ChannelBaseUrl: "https://openspeech.bytedance.com", ApiKey: "test-speech-key", UpstreamModelName: name},
+		OriginModelName: name,
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+	}
+	adaptor := New(plugin)
+	adaptor.Init(info)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Generation: generation, Plugin: binding.Plugin, Route: binding.Route})
+	c.Set("task_request", submission.RequestBody)
+	reserved, err := adaptor.ExtractUsageFactsValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, 0.007, reserved["kilochars"])
+	expr, ok := billing_setting.ResolveTaskBillingExpr("doubao-speech", name, name)
+	require.True(t, ok)
+	cost, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: reserved})
+	require.NoError(t, err)
+	assert.InDelta(t, 7*1.5/10000/7.3, cost, 1e-12)
+	body, err := adaptor.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	url, err := adaptor.BuildRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/ICL_uranus_female_guanhuaifuwu_%E5%A5%B393_tob_v3/streaming", url)
+	assert.Equal(t, "test-speech-key", adaptor.submit.Headers["X-Api-Key"])
+	assert.NotEmpty(t, adaptor.submit.Headers["X-Request-Id"])
+	assert.NotContains(t, adaptor.submit.Headers, "X-Api-Resource-Id")
+	raw, err = io.ReadAll(body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model_id":"doubao-seed-tts-3.0","text":"你好，A😀","voice_settings":{"speed":0.85},"output_format":{"format":"mp3","sample_rate":24000},"language_code":"zh-CN"}`, string(raw))
+	const ready = `{"event":"ready"}` + "\n"
+	const audio = `{"event":"audio","audio":"YWJj"}` + "\n"
+	const final = `{"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED"}`
+	response := func(data string) *http.Response {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain; charset=utf-8"}}, Body: io.NopCloser(strings.NewReader(data))}
+	}
+	withUsage := func(count int) string {
+		return fmt.Sprintf(`{"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED","usage":{"characters":%d}}`, count)
+	}
+	for _, data := range []string{
+		ready + final, ready + audio, ready + audio + `{"event":"error"}`,
+		ready + audio + `{"event":"final","is_final":true,"reason":"FAILED"}`,
+		ready + audio + withUsage(-1), ready + audio + withUsage(2001),
+	} {
+		_, failure := adaptor.ParseResponse(c, response(data), info)
+		require.NotNil(t, failure)
+	}
+	parsed, failure := adaptor.ParseResponse(c, response(ready+audio+withUsage(6)), info)
+	require.Nil(t, failure)
+	require.NotNil(t, parsed.Immediate)
+	assert.Equal(t, 0.006, parsed.Immediate.UsageFacts["kilochars"])
+	parsed, failure = adaptor.ParseResponse(c, response(ready+audio+audio+final), info)
+	require.Nil(t, failure)
+	require.NotNil(t, parsed.Immediate)
+	assert.Equal(t, 0.007, parsed.Immediate.UsageFacts["kilochars"])
+	assert.JSONEq(t, `{"characters":7,"sample_rate":24000,"mime_type":"audio/mpeg","audio_chunks":["YWJj","YWJj"]}`, string(parsed.TaskData))
 }
 
 func TestDoubaoASRPollsStatusHeaderAndMetersRecordingDuration(t *testing.T) {
