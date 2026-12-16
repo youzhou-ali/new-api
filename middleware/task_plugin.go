@@ -643,6 +643,11 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		}
 		bodyObject, _ := requestContext.Body.(map[string]any)
 		bodyKind, _ := bodyObject["kind"].(string)
+		// Legacy URL-encoded fields have the same representation as a fileless multipart request.
+		if c.FullPath() == "/v1/video/generations" && bodyKind == string(pluginruntime.BodyForm) {
+			bodyKind = string(pluginruntime.BodyMultipart)
+			bodyObject["kind"] = bodyKind
+		}
 		allowedBody := false
 		for _, allowed := range pinned.Operation.BodyKinds {
 			if bodyKind == string(allowed) {

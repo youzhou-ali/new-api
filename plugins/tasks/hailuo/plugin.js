@@ -163,7 +163,7 @@ function videoOptions(req) {
   const { model, prompt, duration, seconds, size, image, images, input_reference, metadata, metadata_json,
     input, background, stream, stream_options, instructions, store, previous_response_id, conversation, include,
     tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens, reasoning, text, truncation,
-    user, safety_identifier, prompt_cache_key, ...options } = req;
+    user, safety_identifier, prompt_cache_key, temperature, top_p, service_tier, ...options } = req;
   if (metadata !== undefined && !plainObject(metadata)) throw new Error("metadata must be an object");
   return { ...metadata, ...options };
 }
@@ -173,7 +173,7 @@ function videoDuration(req, metadata) {
   if (req.seconds !== undefined && duration !== undefined && Number(req.seconds) !== Number(duration))
     throw new Error("seconds and duration must match");
   const value = req.seconds ?? duration;
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null || value === "") return undefined;
   const seconds = Number(value);
   if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("duration must be between 1 and 3600");
   return seconds;
@@ -416,6 +416,7 @@ function h3APIError(body) {
 // Older T2V-01*/I2V-01*/S2V-01 official tables disagree on 1080P support (research: 未验证).
 // Keep those models permissive: duration 6 only, resolution optional.
 function validateHailuoCombo(model, duration, resolution, hasImage) {
+  if (duration === null || duration === "") duration = undefined;
   if (isH3(model)) return;
   if (model === "MiniMax-Hailuo-2.3-Fast" && !hasImage) {
     throw new Error("MiniMax-Hailuo-2.3-Fast supports image-to-video only");
@@ -850,7 +851,7 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       req = { ...ctx.body.value };
       // The legacy JSON endpoint also accepts metadata encoded as a JSON string.
-      if (typeof req.metadata === "string") req.metadata = JSON.parse(req.metadata);
+      if (typeof req.metadata === "string") req.metadata = trimmed(req.metadata) ? JSON.parse(req.metadata) : {};
     } else {
       const first = function (name) {
         const values = (ctx.body.fields || {})[name] || [];
@@ -874,7 +875,7 @@ protocols.openai_video = {
       if (metadataText !== undefined) {
         let parsed;
         try {
-          parsed = JSON.parse(metadataText);
+          parsed = trimmed(metadataText) ? JSON.parse(metadataText) : {};
         } catch (e) {
           throw new Error("metadata must be a JSON object string");
         }
@@ -890,6 +891,14 @@ protocols.openai_video = {
         }
       }
     }
+    for (const name of ["image", "images", "input_reference", "seconds", "duration"]) {
+      if (req[name] === null || req[name] === "") delete req[name];
+    }
+    if (ctx.path === "/v1/video/generations") {
+      if (req.duration === 0 || req.duration === "0") delete req.duration;
+      if (Array.isArray(req.images) && req.images.length) delete req.image;
+    }
+    if (req.seconds !== undefined && req.duration === undefined && req.metadata) delete req.metadata.duration;
     const metadata = videoOptions(req);
     const seconds = videoDuration(req, metadata);
     req = { model: ctx.model, prompt: req.prompt, input_reference: req.input_reference, image: req.image, images: req.images, size: req.size, metadata };

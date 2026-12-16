@@ -776,3 +776,76 @@ func TestTaskFailureProvenanceAndRedaction(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedAudioDeniedResourceSwitchesChannelOnce(t *testing.T) {
+	const name = "seed-audio-1.0"
+	oldCache, oldRetry, oldLog, oldConsume := common.MemoryCacheEnabled, common.RetryTimes, model.LOG_DB, common.LogConsumeEnabled
+	common.MemoryCacheEnabled, common.RetryTimes, common.LogConsumeEnabled = true, 0, false
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, common.RetryTimes, model.LOG_DB, common.LogConsumeEnabled = oldCache, oldRetry, oldLog, oldConsume
+	})
+	for _, tc := range []struct {
+		name                        string
+		backup, pinned, deniedAgain bool
+		want                        []int
+	}{
+		{"no alternative", false, false, false, []int{1}},
+		{"pinned", true, true, false, []int{1}},
+		{"same priority", true, false, false, []int{1, 2}},
+		{"denied twice", true, false, true, []int{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, true, &events)
+			model.LOG_DB = db
+			require.NoError(t, db.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Log{}, &model.User{}))
+			for id, plugin := range []string{"seed-audio", "seed-audio", "unrelated"} {
+				if id == 1 && !tc.backup {
+					continue
+				}
+				setting := `{"task_plugin_key":"` + plugin + `"}`
+				ch := model.Channel{Id: id + 1, Name: plugin, Models: name, Status: common.ChannelStatusEnabled, Group: "default", Type: constant.ChannelTypeTaskPlugin, Key: "fixture", Setting: &setting}
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: ch.Id, Enabled: true}).Error)
+			}
+			model.InitChannelCache()
+			t.Cleanup(func() {
+				require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.Channel{}).Error)
+				require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.Ability{}).Error)
+				model.InitChannelCache()
+			})
+			events = nil
+			c := taskSubmissionTestContext()
+			c.Request = httptest.NewRequest(http.MethodPost, "/doubao/api/v3/tts/create", strings.NewReader("{}"))
+			common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeTaskPlugin)
+			if tc.pinned {
+				service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: 1, Source: dto.PinSourceToken, RetryMode: dto.PinRetrySingleAttempt})
+			}
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			info.OriginModelName = name
+			info.ChannelMeta = nil
+			info.LockedChannel = nil
+			var attempts []int
+			_, failure := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				info.InitChannelMeta(c)
+				attempts = append(attempts, info.ChannelId)
+				if info.ChannelId == 1 || tc.deniedAgain {
+					return nil, service.UpstreamTaskError([]byte(`{"code":45000030,"message":"requested resource not granted"}`), http.StatusForbidden)
+				}
+				return &relay.TaskSubmitResult{Platform: "seed-audio", UpstreamTaskID: "accepted", Quota: 123}, nil
+			})
+			require.Equal(t, tc.want, attempts)
+			if tc.backup && !tc.pinned && !tc.deniedAgain {
+				require.Nil(t, failure)
+				assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+			} else {
+				require.NotNil(t, failure)
+				assert.Equal(t, http.StatusForbidden, failure.StatusCode)
+				assert.Contains(t, failure.Message, "45000030")
+				assert.Equal(t, 1, billing.refunds)
+			}
+		})
+	}
+}

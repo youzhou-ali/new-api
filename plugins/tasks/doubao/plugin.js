@@ -134,7 +134,7 @@ const IMAGE_DATA_URI = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/;
 function responsesOptions(req) {
   const { input, instructions, background, stream, stream_options, metadata, store, previous_response_id,
     conversation, include, tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens,
-    reasoning, text, truncation, user, safety_identifier, prompt_cache_key, ...options } = req;
+    reasoning, text, truncation, user, safety_identifier, prompt_cache_key, temperature, top_p, service_tier, ...options } = req;
   return options;
 }
 
@@ -154,6 +154,8 @@ function videoDuration(value) {
 
 function videoIntent(req) {
   const metadata = req.metadata;
+  if (metadata.duration === null || metadata.duration === "") delete metadata.duration;
+  if (req.seconds === null || req.seconds === "") delete req.seconds;
   if (metadata.content !== undefined && !Array.isArray(metadata.content)) throw new Error("metadata.content must be an array");
   const content = metadata.content || [];
   const hasReference = (req.images && req.images.length) || content.some((item) => item && item.type !== "text");
@@ -805,7 +807,7 @@ export function buildSubmitRequest(ctx) {
   const images = Array.isArray(req.images) ? req.images : [];
   const content = images.map((url) => ({ type: "image_url", image_url: { url } })).concat(metadata.content || []);
   const hasReference = content.some((item) => item && item.type !== "text");
-  if (trimmed(req.prompt)) content.push({ type: "text", text: req.prompt });
+  if (trimmed(req.prompt) && !content.some((item) => item && item.type === "text")) content.push({ type: "text", text: req.prompt });
   body.content = rewriteDraftTaskContent(content, ctx.originTasks);
   // -1 lets the model pick the length; extractUsage reserves the longest one.
   if (req.seconds !== undefined) body.duration = videoDuration(req.seconds);
@@ -984,7 +986,7 @@ export const protocols = {
           if (trimmed(image) && !images.includes(trimmed(image))) images.push(trimmed(image));
         }
         if (!prompt && !images.length) throw new Error("input is required");
-        const { image, images: inputImages, prompt: rawPrompt, service_tier, ...requestBody } = responsesOptions(req);
+        const { image, images: inputImages, prompt: rawPrompt, ...requestBody } = responsesOptions(req);
         requestBody.model = model;
         if (prompt) requestBody.prompt = prompt;
         if (images.length) requestBody.image = images;
@@ -1147,7 +1149,7 @@ protocols.openai_video = {
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("JSON object required");
       req = { ...body };
       // The legacy JSON endpoint also accepts metadata encoded as a JSON string.
-      if (typeof req.metadata === "string") req.metadata = JSON.parse(req.metadata);
+      if (typeof req.metadata === "string") req.metadata = trimmed(req.metadata) ? JSON.parse(req.metadata) : {};
     } else {
       req = {};
       const fields = ctx.body.fields || {};
@@ -1161,7 +1163,7 @@ protocols.openai_video = {
       delete req.metadata_json;
       if (metadataText !== undefined) {
         try {
-          req.metadata = JSON.parse(metadataText);
+          req.metadata = trimmed(metadataText) ? JSON.parse(metadataText) : {};
         } catch (e) {
           throw new Error("metadata must be a JSON object string");
         }
@@ -1175,6 +1177,14 @@ protocols.openai_video = {
         }
       }
     }
+    for (const name of ["image", "images", "input_reference", "seconds", "duration"]) {
+      if (req[name] === null || req[name] === "") delete req[name];
+    }
+    if (ctx.path === "/v1/video/generations") {
+      if (req.duration === 0 || req.duration === "0") delete req.duration;
+      if (Array.isArray(req.images) && req.images.length) delete req.image;
+    }
+    if (req.seconds !== undefined && req.duration === undefined && req.metadata) delete req.metadata.duration;
     const metadata = videoOptions(req);
     const content = metadata.content === undefined ? [] : metadata.content;
     if (!Array.isArray(content)) throw new Error("metadata.content must be an array");

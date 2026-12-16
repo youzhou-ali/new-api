@@ -14,7 +14,7 @@ export const meta = {
     en: "Synthesize speech and transcribe recordings with Doubao Speech",
     zh: "使用豆包语音合成语音和转写录音文件",
   },
-  version: "1.3.0",
+  version: "1.4.0",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
@@ -109,6 +109,8 @@ function speechRequest(payload) {
       throw new Error("invalid language_code");
     }
     if (body.language_code.toLowerCase() === "zh-cn") body.language_code = "zh";
+    // Auto detection can select a language for which the vendor rejects subtitles.
+    if (body.language_code.toLowerCase() === "auto" && body.enable_subtitle === true) body.enable_subtitle = false;
     body.output_format = audioOutput(body, optionalObject(body.output_format, "output_format"), true);
     const settings = optionalObject(body.voice_settings, "voice_settings");
     moveFields(body, settings, ["speed", "volume", "pitch", "instructions", "similarity_boost", "fidelity_boost", "dialect_boost"]);
@@ -272,6 +274,14 @@ export function parseSubmitResponse(ctx, resp) {
       if (part.event === "ready") continue;
       if (part.event === "alignment") {
         const { event, ...sentence } = part;
+        // Alignment word times are seconds from the start of the synthesis,
+        // including gaps between sentences. Keep the original words as well.
+        const words = Array.isArray(part.words) ? part.words : [];
+        const first = words[0], last = words[words.length - 1];
+        if (Number.isFinite(first?.startTime) && Number.isFinite(last?.endTime) && first.startTime >= 0 && last.endTime >= first.startTime) {
+          sentence.start_ms = Math.round(first.startTime * 1000);
+          sentence.end_ms = Math.round(last.endTime * 1000);
+        }
         subtitles.push(sentence);
         continue;
       }

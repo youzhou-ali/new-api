@@ -317,34 +317,80 @@ func TestImageHelperKeepsAdaptorClassifiedConvertError(t *testing.T) {
 	assert.Contains(t, apiErr.Error(), "not served by the alibaba task plugin")
 }
 
+type miniMaxTestTransport func(*http.Request) (*http.Response, error)
+
+func (f miniMaxTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestMiniMaxChatPassThroughPreservesRequestBytes(t *testing.T) {
 	service.InitHttpClient()
-	const payload = `{ "model":"MiniMax-M3","messages":[{"role":"user","content":"hello"}],"thinking":{"type":"disabled"},"future":{"zero":0,"flags":[false,null]} }`
-	received := make(chan string, 1)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		assert.NoError(t, err)
-		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
-		received <- string(body)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, `{"error":{"message":"fixture upstream failure","type":"upstream_error"}}`)
-	}))
-	t.Cleanup(upstream.Close)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
-	c.Request.Header.Set("Content-Type", "application/json")
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-	common.SetContextKey(c, constant.ContextKeyOriginalModel, "MiniMax-M3")
-	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
-	request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
-	require.NoError(t, err)
-	info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, request, nil)
-	require.NoError(t, err)
-	apiErr := TextHelper(c, info)
-	require.NotNil(t, apiErr)
-	require.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
-	require.Len(t, received, 1)
-	assert.Equal(t, payload, <-received)
+	client := service.GetHttpClient()
+	previous := client.Transport
+	t.Cleanup(func() { client.Transport = previous })
+	const base = `{ "model":"MiniMax-M3","messages":[{"role":"user","content":"hello"}],"thinking":{"type":"disabled"},"future":{"zero":0,"flags":[false,null],"service_tier":"nested"}`
+	const stream = `,"stream":true`
+	const usage = `,"stream_options":{"include_usage":true}`
+	const priority = `,"service_tier":"priority"`
+	for _, tc := range []struct {
+		name, input, want               string
+		allowTier, hideUsage, otherHost bool
+	}{
+		{name: "unchanged"},
+		{name: "paid tier blocked", input: priority},
+		{name: "paid tier allowed", input: priority, want: priority, allowTier: true},
+		{name: "missing options", input: stream, want: stream + usage},
+		{name: "null options", input: stream + `,"stream_options":null`, want: stream + usage},
+		{name: "explicit true", input: stream + usage, want: stream + usage},
+		{name: "hidden usage and other options", input: stream + priority + `,"stream_options":{"extra":0,"include_usage":false}`,
+			want: stream + `,"stream_options":{"extra":0,"include_usage":true}`, hideUsage: true},
+		{name: "unrelated host", input: stream + priority, want: stream + priority, otherHost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := base + tc.input + "}"
+			host := "https://api.minimax.cn"
+			if tc.otherHost {
+				host = "https://other.example"
+			}
+			var received string
+			client.Transport = miniMaxTestTransport(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, host+"/v1/chat/completions", r.URL.String())
+				received = string(body)
+				return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"fixture failure"}}`))}, nil
+			})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "MiniMax-M3")
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, host)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AllowServiceTier: tc.allowTier})
+			request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+			require.NoError(t, err)
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, request, nil)
+			require.NoError(t, err)
+			apiErr := TextHelper(c, info)
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.Equal(t, base+tc.want+"}", received)
+			assert.Equal(t, !tc.hideUsage, info.ShouldIncludeUsage)
+			stored, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			raw, err := stored.Bytes()
+			require.NoError(t, err)
+			assert.Equal(t, payload, string(raw), "retries must start from the original body")
+		})
+	}
+}
+
+func TestMiniMaxRejectsAmbiguousBillingOptions(t *testing.T) {
+	for _, raw := range []string{
+		`{"service_tier":"default","service_tier":"priority"}`,
+		`{"stream_options":{},"stream_options":{"include_usage":false}}`,
+		`{"stream_options":{"include_usage":true,"include_usage":false}}`,
+	} {
+		_, err := miniMaxChatBody([]byte(raw), true, false)
+		require.Error(t, err)
+	}
 }

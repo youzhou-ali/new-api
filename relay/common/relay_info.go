@@ -266,6 +266,17 @@ func (info *RelayInfo) RequestedImageCount() int {
 	return 1
 }
 
+func (meta *ChannelMeta) IsMiniMaxOpenAI() bool {
+	if meta.ChannelType != constant.ChannelTypeOpenAI {
+		return false
+	}
+	switch strings.TrimRight(meta.ChannelBaseUrl, "/") {
+	case "https://api.minimax.cn", "https://api.minimax.io", "https://api.minimaxi.com":
+		return true
+	}
+	return false
+}
+
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ResponseModel = nil
 	info.FinalRequestRelayFormat = ""
@@ -318,12 +329,9 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// MiniMax's OpenAI endpoint accepts native chat bodies. Claude and Gemini
 	// clients reach that same endpoint through the OpenAI adaptor and still
 	// need protocol conversion, even when the channel passes chat bodies through.
-	if channelType == constant.ChannelTypeOpenAI && channelMeta.ChannelSetting.PassThroughBodyEnabled &&
+	if channelMeta.ChannelSetting.PassThroughBodyEnabled && channelMeta.IsMiniMaxOpenAI() &&
 		(info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini) {
-		switch strings.TrimRight(channelMeta.ChannelBaseUrl, "/") {
-		case "https://api.minimax.cn", "https://api.minimax.io", "https://api.minimaxi.com":
-			channelMeta.ChannelSetting.PassThroughBodyEnabled = false
-		}
+		channelMeta.ChannelSetting.PassThroughBodyEnabled = false
 	}
 
 	if channelType == constant.ChannelTypeAdvancedCustom &&

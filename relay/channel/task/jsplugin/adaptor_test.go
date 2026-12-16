@@ -247,7 +247,7 @@ func TestDoubaoSpeechNativeAudioAndSubtitles(t *testing.T) {
 {"code":20000000,"usage":{"text_words":2}}`, "audio/wav",
 		},
 		{
-			"3.0 PCM", `{"model":"doubao-seed-tts-3.0","text":"Hi","output_format":{"format":"pcm","sample_rate":16000},"enable_subtitle":true}`,
+			"3.0 PCM", `{"model":"doubao-seed-tts-3.0","text":"Hi","language_code":"zh","output_format":{"format":"pcm","sample_rate":16000},"enable_subtitle":true}`,
 			`{"event":"audio","audio":"YWJj"}
 {"event":"alignment",` + sentence + `}
 {"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED","usage":{"characters":2}}`, "audio/pcm",
@@ -268,8 +268,59 @@ func TestDoubaoSpeechNativeAudioAndSubtitles(t *testing.T) {
 			require.NoError(t, err)
 			raw, err := common.Marshal(resp.(map[string]any)["taskData"])
 			require.NoError(t, err)
-			assert.JSONEq(t, `{"audio_chunks":["YWJj"],"characters":2,"sample_rate":16000,"mime_type":"`+tc.mime+`","subtitles":[{`+sentence+`}]}`, string(raw))
+			wantSentence := sentence
+			if input["model"] == "doubao-seed-tts-3.0" {
+				wantSentence += `,"start_ms":0,"end_ms":500`
+			}
+			assert.JSONEq(t, `{"audio_chunks":["YWJj"],"characters":2,"sample_rate":16000,"mime_type":"`+tc.mime+`","subtitles":[{`+wantSentence+`}]}`, string(raw))
 		})
+	}
+}
+
+func TestDoubaoV3AlignmentUsesAbsoluteMilliseconds(t *testing.T) {
+	source, err := plugins.Source("doubao-speech")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "doubao-speech"})
+	require.NoError(t, err)
+	for _, lang := range []string{"", "auto", "zh"} {
+		input := map[string]any{"model": "doubao-seed-tts-3.0", "input": "早。好。", "enable_subtitle": true, "instructions": []string{"温柔自然"}, "sample_rate": 48000, "pitch": -2, "volume": 0.9, "fidelity_boost": false, "session_id": "part"}
+		if lang != "" {
+			input["language_code"] = lang
+		}
+		intent, err := plugin.Engine.CallPath(t.Context(), "native", []string{"speak"}, map[string]any{"body": map[string]any{"kind": "json", "value": input}})
+		require.NoError(t, err)
+		ctx := map[string]any{"model": input["model"], "publicTaskId": "public", "requestBody": intent.(map[string]any)["requestBody"]}
+		out, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+		require.NoError(t, err)
+		body := out.(map[string]any)["body"].(map[string]any)
+		assert.Equal(t, lang == "zh", body["enable_subtitle"])
+		assert.Equal(t, "part", body["session_id"])
+		settings, err := common.Marshal(body["voice_settings"])
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"speed":1,"instructions":["温柔自然"],"pitch":-2,"volume":0.9,"fidelity_boost":false}`, string(settings))
+		if lang != "zh" {
+			continue
+		}
+		resp, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, map[string]any{"body": `{"event":"audio","audio":"YWJj"}
+{"event":"alignment","text":"早。","words":[{"word":"早。","startTime":0,"endTime":2.125}]}
+{"event":"alignment","text":"好。","words":[{"word":"好","startTime":2.6800416,"endTime":2.925},{"word":"。","startTime":2.925,"endTime":3.1006}]}
+{"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED","usage":{"characters":6}}`})
+		require.NoError(t, err)
+		raw, err := common.Marshal(resp.(map[string]any)["taskData"])
+		require.NoError(t, err)
+		var data struct {
+			Subtitles []struct {
+				Start int `json:"start_ms"`
+				End   int `json:"end_ms"`
+			}
+			Characters int
+			Rate       int `json:"sample_rate"`
+		}
+		require.NoError(t, common.Unmarshal(raw, &data))
+		require.Len(t, data.Subtitles, 2)
+		assert.Equal(t, []int{0, 2125, 2680, 3101}, []int{data.Subtitles[0].Start, data.Subtitles[0].End, data.Subtitles[1].Start, data.Subtitles[1].End})
+		assert.Equal(t, 6, data.Characters)
+		assert.Equal(t, 48000, data.Rate)
 	}
 }
 
@@ -308,6 +359,11 @@ func TestDoubaoSpeechReturnsInlineMP3AndMetersProviderCharacters(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0.003, reserved["kilochars"])
 
+	oversize := strings.Repeat("A", maxTaskPluginInlineResultBytes+maxTaskPluginPersistedJSONBytes+1)
+	_, rejected := adaptor.ParseResponse(c, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(oversize))}, info)
+	require.NotNil(t, rejected)
+	assert.True(t, rejected.NoRetry)
+	assert.Contains(t, rejected.Message, "size limit")
 	chunk := strings.Repeat("A", maxTaskPluginPersistedJSONBytes)
 	body := `{"code":0,"data":"` + chunk + `"}` + "\n" + `{"code":20000000,"usage":{"text_words":2}}`
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader(body))}

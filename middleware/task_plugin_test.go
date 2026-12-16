@@ -2443,6 +2443,10 @@ func TestLegacyVideoPreservesOfficialOptions(t *testing.T) {
 				body := c.GetStringMap("task_request")
 				require.Equal(t, name, body["model"])
 				metadata := body["metadata"].(map[string]any)
+				if body["prompt"] == "hello" {
+					c.Status(http.StatusNoContent)
+					return
+				}
 				assert.Equal(t, false, metadata["future"])
 				assert.Len(t, metadata["content"], 1)
 				c.Status(http.StatusNoContent)
@@ -2452,6 +2456,27 @@ func TestLegacyVideoPreservesOfficialOptions(t *testing.T) {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 			assert.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+			for _, tc := range []struct {
+				mime, data string
+				status     int
+			}{
+				{"application/json", `{"model":"` + name + `","prompt":"hello","image":"","images":null,"metadata":"","duration":0,"seconds":null}`, 204},
+				{"application/x-www-form-urlencoded", "model=" + name + "&prompt=hello&duration=0&metadata=", 204},
+				{"application/json", `{"model":"` + name + `","content":"invalid","seconds":4,"duration":5}`, 400},
+			} {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.data))
+				req.Header.Set("Content-Type", tc.mime)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				if tc.status == 400 {
+					var response map[string]any
+					require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+					assert.NotEmpty(t, response["message"])
+					assert.NotEmpty(t, response["code"])
+					assert.Contains(t, response, "data")
+				}
+			}
 		})
 	}
 }

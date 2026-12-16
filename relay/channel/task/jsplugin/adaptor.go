@@ -517,8 +517,11 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	acceptedStream := streaming || mediaType == "text/event-stream"
 	discardsResult := a.discardsImmediateResult(c)
+	// The provider has already synthesized this inline audio. Retrying a
+	// rejected or oversized result can charge the same synthesis twice.
+	inlineSpeech := discardsResult && a.plugin.Meta.Key == "doubao-speech" && resp.StatusCode/100 == 2
 	defer func() {
-		if acceptedStream && taskErr != nil {
+		if (acceptedStream || inlineSpeech) && taskErr != nil {
 			taskErr.NoRetry = true
 		}
 	}()
@@ -532,7 +535,11 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		responseBody, err = a.readSubmitEvents(c.Request.Context(), resp, a.submitContext(c, info))
 	} else {
 		limit := maxTaskPluginPersistedJSONBytes
-		if discardsResult {
+		if inlineSpeech {
+			// Base64 chunks are returned verbatim. Allow for the upstream JSONL
+			// envelope, but bound the data before creating copies in the JS VM.
+			limit = maxTaskPluginInlineResultBytes + maxTaskPluginPersistedJSONBytes
+		} else if discardsResult {
 			limit = maxTaskPluginInlineJSONBytes
 		}
 		var body []byte
