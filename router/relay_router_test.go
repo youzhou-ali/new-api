@@ -333,6 +333,7 @@ func TestDoubaoSpeakers(t *testing.T) {
 	require.NoError(t, model.DB.Create(&user).Error)
 	tokens := []model.Token{
 		{UserId: user.Id, Key: "speakerkey", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "seed-tts-2.0"},
+		{UserId: user.Id, Key: "v3key", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "doubao-seed-tts-3.0"},
 		{UserId: user.Id, Key: "restricted", RemainQuota: 20, ModelLimitsEnabled: true, ModelLimits: "seed-audio-1.0"},
 		{UserId: user.Id, Key: "expired", RemainQuota: 20, ExpiredTime: 1},
 		{UserId: user.Id, Key: "disabled", RemainQuota: 20, Status: common.TokenStatusDisabled},
@@ -450,6 +451,30 @@ func TestDoubaoSpeakers(t *testing.T) {
 	for key, status := range map[string]int{"": 401, "unknown": 401, "restricted": 403, "empty": 403, "disabled": 401, "expired": 401} {
 		request(engine, key, list, status)
 	}
+	const listV3 = `{"model":"doubao-seed-tts-3.0","language":"zh"}`
+	request(engine, "v3key", listV3, 403)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: service.SeedTTS3Model, ChannelId: channel.Id, Enabled: true}).Error)
+	v3Calls := 0
+	http.DefaultTransport = speakerTransport(func(r *http.Request) (*http.Response, error) {
+		v3Calls++
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"ResourceIDs":["seed-tts-3.0"],"Page":1,"Limit":100}`, string(raw))
+		const payload = `{"Result":{"Total":2,"Speakers":[
+			{"Status":"online","ResourceID":"seed-tts-3.0","VoiceType":"ICL_uranus_female_guanhuaifuwu_女93_tob_v3","Languages":[{"Language":"zh"}]},
+			{"Status":"online","ResourceID":"seed-tts-2.0","VoiceType":"v2","Languages":[{"Language":"zh"}]}]}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
+	})
+	v3 := request(engine, "v3key", listV3, 200)
+	assert.Contains(t, v3, `"model":"doubao-seed-tts-3.0"`)
+	assert.Contains(t, v3, `"voice":"ICL_uranus_female_guanhuaifuwu_女93_tob_v3"`)
+	assert.Contains(t, v3, `"total":1`)
+	request(engine, "speakerkey", listV3, 403)
+	request(engine, "v3key", list, 403)
+	assert.Contains(t, request(engine, "speakerkey", list, 200), "Vivi")
+	assert.Equal(t, v3, request(engine, "v3key", listV3, 200))
+	assert.Equal(t, 1, v3Calls)
+
 	t.Run("model rate limit applies on cache hits", func(t *testing.T) {
 		enabled, minutes, groups := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes, setting.ModelRequestRateLimitGroup
 		t.Cleanup(func() {
@@ -506,7 +531,7 @@ func TestSpeakerCatalogExpiry(t *testing.T) {
 			}
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"Result":{"Total":0,"Speakers":[]}}`))}, nil
 		})
-		catalog := service.NewSpeakerCatalog("ak", "sk")
+		catalog := service.NewSpeakerCatalog("ak", "sk", service.SeedTTSModel)
 		_, err := catalog.List(t.Context())
 		require.NoError(t, err)
 		time.Sleep(59 * time.Minute)

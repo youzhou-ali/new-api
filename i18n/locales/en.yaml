@@ -93,7 +93,7 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 # Doubao speech catalog
-speakers.invalid_request: "Use JSON with model seed-tts-2.0, optional gender male or female, page ≥ 1 and limit 1–100"
+speakers.invalid_request: "Use JSON with model seed-tts-2.0 or doubao-seed-tts-3.0, optional gender male or female, page ≥ 1 and limit 1–100"
 speakers.not_configured: "The speaker catalog is not configured"
 speakers.timeout: "The speaker catalog request timed out"
 speakers.upstream_failed: "Could not retrieve the speaker catalog"

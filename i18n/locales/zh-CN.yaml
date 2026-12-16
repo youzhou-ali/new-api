@@ -94,7 +94,7 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 # Doubao speech catalog
-speakers.invalid_request: "请用 JSON 提交，model 为 seed-tts-2.0，gender 可选 male 或 female，page ≥ 1，limit 为 1–100"
+speakers.invalid_request: "请用 JSON 提交，model 为 seed-tts-2.0 或 doubao-seed-tts-3.0，gender 可选 male 或 female，page ≥ 1，limit 为 1–100"
 speakers.not_configured: "中转站未配置音色查询凭证"
 speakers.timeout: "音色查询超时"
 speakers.upstream_failed: "获取上游音色列表失败"

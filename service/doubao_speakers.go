@@ -18,22 +18,25 @@ import (
 )
 
 const (
-	SeedTTSModel = "seed-tts-2.0"
-	speakersURL  = "https://open.volcengineapi.com/?Action=ListSpeakers&Version=2025-05-20"
+	SeedTTSModel       = "seed-tts-2.0"
+	SeedTTS3Model      = "doubao-seed-tts-3.0"
+	SeedTTS3ResourceID = "seed-tts-3.0"
+	speakersURL        = "https://open.volcengineapi.com/?Action=ListSpeakers&Version=2025-05-20"
 )
 
 // Each catalog belongs to one upstream account and one model. Only the
 // complete, unfiltered catalog is shared between authorized callers.
 type SpeakerCatalog struct {
 	accessKey, secretKey string
+	resourceID           string
 	refresh              singleflight.Group
 	speakers             []Speaker
 	expires              time.Time
 	refreshErr           error
 }
 
-func NewSpeakerCatalog(accessKey, secretKey string) *SpeakerCatalog {
-	return &SpeakerCatalog{accessKey: accessKey, secretKey: secretKey}
+func NewSpeakerCatalog(accessKey, secretKey, resourceID string) *SpeakerCatalog {
+	return &SpeakerCatalog{accessKey: accessKey, secretKey: secretKey, resourceID: resourceID}
 }
 
 type Speaker struct {
@@ -91,7 +94,7 @@ func (catalog *SpeakerCatalog) List(ctx context.Context) ([]Speaker, error) {
 	}
 	// All reads and writes to the cached snapshot use the same flight key.
 	// A disconnected caller must not cancel another caller's refresh.
-	result := catalog.refresh.DoChan(SeedTTSModel, func() (any, error) {
+	result := catalog.refresh.DoChan(catalog.resourceID, func() (any, error) {
 		if time.Now().Before(catalog.expires) {
 			return catalog.speakers, catalog.refreshErr
 		}
@@ -119,10 +122,17 @@ func (catalog *SpeakerCatalog) List(ctx context.Context) ([]Speaker, error) {
 }
 
 // Match the voice IDs accepted by the doubao-speech synthesis route.
-var speechVoiceID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
+var (
+	speechVoiceID   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
+	speechV3VoiceID = regexp.MustCompile(`^[A-Za-z0-9_\p{Han}-]{1,100}$`)
+)
 
 func (catalog *SpeakerCatalog) fetch(ctx context.Context) ([]Speaker, error) {
 	speakers := make([]Speaker, 0)
+	validID := speechVoiceID
+	if catalog.resourceID == SeedTTS3ResourceID {
+		validID = speechV3VoiceID
+	}
 	seen := make(map[string]bool)
 	var received, expected int
 	for page := 1; ; page++ {
@@ -138,7 +148,7 @@ func (catalog *SpeakerCatalog) fetch(ctx context.Context) ([]Speaker, error) {
 			return nil, errors.New("invalid ListSpeakers pagination")
 		}
 		for _, item := range items {
-			if item.Status != "online" || item.ResourceID != SeedTTSModel || !speechVoiceID.MatchString(item.VoiceType) {
+			if item.Status != "online" || item.ResourceID != catalog.resourceID || !validID.MatchString(item.VoiceType) {
 				continue
 			}
 			if seen[item.VoiceType] {
@@ -158,7 +168,7 @@ func (catalog *SpeakerCatalog) fetch(ctx context.Context) ([]Speaker, error) {
 
 func (catalog *SpeakerCatalog) fetchPage(ctx context.Context, page int) ([]volcSpeaker, int, error) {
 	body, err := common.Marshal(map[string]any{
-		"ResourceIDs": []string{SeedTTSModel}, "Page": page, "Limit": 100,
+		"ResourceIDs": []string{catalog.resourceID}, "Page": page, "Limit": 100,
 	})
 	if err != nil {
 		return nil, 0, err
