@@ -215,6 +215,14 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "multi_female_tuanzi_v3_uranus_bigtts")
 
+	for _, code := range []string{"auto", "zh", "zh-CN-x-sichuan", "es-MX"} {
+		value, err := decode(map[string]any{"model": name, "input": "test", "language_code": code})
+		require.NoError(t, err)
+		raw, err := common.Marshal(value)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"languageCode":"`+code+`"`)
+	}
+
 	const voice = "ICL_uranus_female_guanhuaifuwu_女93_tob_v3"
 	decoded, err := decode(map[string]any{"model": name, "input": "你好，A😀", "voice": voice, "speech_rate": -15, "language_code": "zh-CN"})
 	require.NoError(t, err)
@@ -256,7 +264,7 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 	assert.NotContains(t, adaptor.submit.Headers, "X-Api-Resource-Id")
 	raw, err = io.ReadAll(body)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"model_id":"doubao-seed-tts-3.0","text":"你好，A😀","voice_settings":{"speed":0.85},"output_format":{"format":"mp3","sample_rate":24000},"language_code":"zh-CN"}`, string(raw))
+	assert.JSONEq(t, `{"model_id":"doubao-seed-tts-3.0","text":"你好，A😀","voice_settings":{"speed":0.85},"output_format":{"format":"mp3","sample_rate":24000},"language_code":"zh"}`, string(raw))
 	const ready = `{"event":"ready"}` + "\n"
 	const audio = `{"event":"audio","audio":"YWJj"}` + "\n"
 	const final = `{"event":"final","is_final":true,"reason":"TTS_STREAM_FINAL_REASON_CLOSED"}`
