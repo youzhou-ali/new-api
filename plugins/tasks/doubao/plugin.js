@@ -128,22 +128,45 @@ const MAX_REFERENCE_IMAGES = 14;
 const MAX_INPUT_IMAGE_BYTES = 31457280;
 // Base64 references must be `data:image/<lowercase format>;base64,<payload>`.
 const IMAGE_DATA_URI = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/;
-// Responses fields copied verbatim into the Ark body. `background` is excluded:
-// on /v1/responses it is the host's boolean background-execution flag, not Ark's
-// string transparency option. `tools` is filtered separately.
-const IMAGE_REQUEST_KEYS = [
-  "size",
-  "seed",
-  "guidance_scale",
-  "response_format",
-  "watermark",
-  "optimize_prompt",
-  "optimize_prompt_options",
-  "sequential_image_generation",
-  "sequential_image_generation_options",
-  "output_format",
-  "layer_decomposition",
-];
+
+// Remove protocol controls, not unknown vendor fields. The native routes
+// already carry the vendor envelope and do not pass through this conversion.
+function responsesOptions(req) {
+  const { input, instructions, background, stream, stream_options, metadata, store, previous_response_id,
+    conversation, include, tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens,
+    reasoning, text, truncation, user, safety_identifier, prompt_cache_key, ...options } = req;
+  return options;
+}
+
+function videoOptions(req) {
+  const { model, prompt, image, images, input_reference, size, seconds, metadata, metadata_json,
+    stream, background, ...options } = req;
+  return { ...objectValue(metadata, "metadata"), ...options };
+}
+
+function videoDuration(value) {
+  const seconds = Number(value);
+  if ((typeof value !== "number" && typeof value !== "string") ||
+      (seconds !== -1 && (!Number.isInteger(seconds) || seconds <= 0 || seconds > 3600)))
+    throw new Error("seconds must be -1 or between 1 and 3600");
+  return seconds;
+}
+
+function videoIntent(req) {
+  const metadata = req.metadata;
+  if (metadata.content !== undefined && !Array.isArray(metadata.content)) throw new Error("metadata.content must be an array");
+  const content = metadata.content || [];
+  const hasReference = (req.images && req.images.length) || content.some((item) => item && item.type !== "text");
+  if (!content.length && !hasReference && !trimmed(req.prompt)) throw new Error("input is required");
+  if (req.seconds !== undefined && metadata.duration !== undefined && videoDuration(req.seconds) !== videoDuration(metadata.duration))
+    throw new Error("seconds and duration must match");
+  const duration = req.seconds ?? metadata.duration;
+  if (duration !== undefined) req.seconds = videoDuration(duration);
+  const intent = { kind: "submit", model: req.model, action: hasReference ? "image_to_video" : "text_to_video", requestBody: req };
+  const originTaskIds = draftTaskIds(content);
+  if (originTaskIds.length) intent.originTaskIds = originTaskIds;
+  return intent;
+}
 
 const IMAGE_UNIT_LABEL = { en: "image", zh: "张", "zh-TW": "張", fr: "image", ja: "枚", ru: "изображение", vi: "ảnh" };
 // Each output image is billed at its own pixel tier (official pricing bills
@@ -303,7 +326,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.4.0",
+  version: "1.5.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -523,12 +546,7 @@ function convertImage(ctx) {
   const model = trimmed(ctx.upstreamModel || req.model);
   if (!model) throw new Error("model is required");
   const profile = imageProfile(ctx);
-  const body = {};
-  for (const key of Object.keys(req)) {
-    if (key === "model" || key === "stream" || req[key] === undefined) continue;
-    body[key] = req[key];
-  }
-  body.model = model;
+  const body = { ...req, model };
   for (const key of ["watermark", "optimize_prompt", "layer_decomposition"]) {
     if (body[key] !== undefined && typeof body[key] !== "boolean") throw new Error(key + " must be a boolean");
   }
@@ -732,30 +750,8 @@ export const native = {
     const model = trimmed(body.model);
     if (!model) throw new Error("model is required");
     if (body.content !== undefined && !Array.isArray(body.content)) throw new Error("content must be an array");
-    const content = Array.isArray(body.content) ? body.content : [];
-    const texts = [];
-    let hasReference = false;
-    for (const item of content) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      if (item.type === "text" && typeof item.text === "string") texts.push(item.text);
-      else hasReference = true;
-    }
-    if (!texts.length && !hasReference) throw new Error("content is required");
-    const requestBody = {
-      model: model,
-      prompt: texts
-        .filter(function (text) {
-          return trimmed(text);
-        })
-        .join("\n"),
-      metadata: body,
-    };
-    const seconds = Number(body.duration);
-    if (Number.isFinite(seconds) && seconds > 0) requestBody.seconds = seconds;
-    const intent = { kind: "submit", model: model, action: hasReference ? "image_to_video" : "text_to_video", requestBody: requestBody };
-    const originTaskIds = draftTaskIds(content);
-    if (originTaskIds.length) intent.originTaskIds = originTaskIds;
-    return intent;
+    if (!body.content || !body.content.length) throw new Error("content is required");
+    return videoIntent({ model, metadata: body });
   },
   taskCreated: function (ctx, task) {
     const data = task.data && typeof task.data === "object" && !Array.isArray(task.data) ? task.data : {};
@@ -805,19 +801,14 @@ export function buildSubmitRequest(ctx) {
   const metadata = req.metadata || {};
   // Reject output tiers the model does not offer before any quota is reserved.
   videoResolution(ctx);
-  const body = Object.assign({ model: req.model || "", content: [] }, metadata);
-  const imageContent = [];
+  const body = { ...metadata, model: ctx.upstreamModel || ctx.model || req.model };
   const images = Array.isArray(req.images) ? req.images : [];
-  for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
-  const metadataContent = Array.isArray(body.content) ? body.content : [];
-  body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
-  const hasReference = body.content.length > 0;
-  if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
-  if (Array.isArray(body.content)) body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
+  const content = images.map((url) => ({ type: "image_url", image_url: { url } })).concat(metadata.content || []);
+  const hasReference = content.some((item) => item && item.type !== "text");
+  if (trimmed(req.prompt)) content.push({ type: "text", text: req.prompt });
+  body.content = rewriteDraftTaskContent(content, ctx.originTasks);
   // -1 lets the model pick the length; extractUsage reserves the longest one.
-  const seconds = Number.parseInt(req.seconds || "", 10);
-  if (seconds > 0 || seconds === -1) body.duration = seconds;
-  body.model = ctx.upstreamModel || body.model;
+  if (req.seconds !== undefined) body.duration = videoDuration(req.seconds);
   return {
     url: apiRoot(ctx) + "/api/v3/contents/generations/tasks",
     method: "POST",
@@ -864,6 +855,7 @@ export function extractUsage(ctx) {
   // A missing duration or -1 (the model picks the length; Seedance 2.5
   // defaults to it) reserves the longest duration the model can produce.
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
+  if (seconds === -1) seconds = profile.maxDuration;
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : profile.maxDuration;
@@ -992,12 +984,10 @@ export const protocols = {
           if (trimmed(image) && !images.includes(trimmed(image))) images.push(trimmed(image));
         }
         if (!prompt && !images.length) throw new Error("input is required");
-        const requestBody = { model: model };
+        const { image, images: inputImages, prompt: rawPrompt, service_tier, ...requestBody } = responsesOptions(req);
+        requestBody.model = model;
         if (prompt) requestBody.prompt = prompt;
         if (images.length) requestBody.image = images;
-        for (const key of IMAGE_REQUEST_KEYS) {
-          if (Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
-        }
         // Responses `background` (boolean background execution) is host-owned and never reaches Ark;
         // Ark's string `background` transparency option is available on the native route only.
         // Only Ark's documented web_search tool is forwarded; function and other Responses tools are dropped.
@@ -1016,19 +1006,13 @@ export const protocols = {
       for (const image of [req.image, req.input_reference].concat(req.images || [], input.images)) {
         if (trimmed(image) && !images.includes(trimmed(image))) images.push(trimmed(image));
       }
-      if (!prompt && images.length === 0) throw new Error("input is required");
-      const metadata = Object.assign({}, req.metadata || {});
-      if (Object.prototype.hasOwnProperty.call(req, "resolution")) metadata.resolution = req.resolution;
-      else if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size);
-      const requestBody = { model: model, prompt: prompt, metadata: metadata };
+      const metadata = videoOptions({ ...responsesOptions(req), metadata: req.metadata });
+      if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size);
+      const requestBody = { model, prompt, metadata };
       if (images.length) requestBody.images = images;
-      if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.seconds = req.seconds;
-      else if (Object.prototype.hasOwnProperty.call(req, "duration")) requestBody.seconds = req.duration;
-      if (Object.prototype.hasOwnProperty.call(req, "size")) requestBody.size = req.size;
-      const intent = { kind: "submit", model: model, action: images.length ? "image_to_video" : "text_to_video", requestBody: requestBody };
-      const originTaskIds = draftTaskIds(metadata.content);
-      if (originTaskIds.length) intent.originTaskIds = originTaskIds;
-      return intent;
+      if (req.seconds !== undefined) requestBody.seconds = req.seconds;
+      if (req.size !== undefined) requestBody.size = req.size;
+      return videoIntent(requestBody);
     },
     renderEvents: function (ctx, task, previousState) {
       const status = String(task.status || "UNKNOWN").toUpperCase();
@@ -1087,7 +1071,7 @@ export const protocols = {
           if (req[key] !== "true" && req[key] !== "false") throw new Error(key + " must be true or false");
           req[key] = req[key] === "true";
         }
-        for (const key of ["optimize_prompt_options", "sequential_image_generation_options", "tools"]) {
+        for (const key of ["optimize_prompt_options", "sequential_image_generation_options", "layer_decomposition_options", "tools"]) {
           if (req[key] === undefined) continue;
           try {
             req[key] = JSON.parse(req[key]);
@@ -1114,11 +1098,10 @@ export const protocols = {
       // Seedream has no per-request image count; multiple images come from group generation.
       if (req.n !== undefined && req.n !== null && req.n !== 1) throw new Error("n must be 1; use sequential_image_generation for multiple images");
       if (req.mask !== undefined) throw new Error("mask is not supported");
-      const requestBody = { model: model };
-      for (const key of IMAGE_REQUEST_KEYS.concat(["prompt", "image", "background", "tools"])) {
-        // The host inlines b64_json from the upstream URLs; Ark always answers with URLs.
-        if (key !== "response_format" && Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
-      }
+      // The host owns image count and the output envelope, including b64_json conversion.
+      const { n, response_format, style, quality, user, moderation, input_fidelity, partial_images, ...requestBody } = req;
+      if (response_format === "url") requestBody.response_format = response_format;
+      requestBody.model = model;
       if (uploads.length) requestBody.image = [].concat(requestBody.image === undefined ? [] : requestBody.image, uploads);
       const converted = convertImage({ model: model, requestBody: requestBody });
       if (ctx.operation === "edit" && converted.action !== "image_to_image") throw new Error("image is required");
@@ -1162,7 +1145,9 @@ protocols.openai_video = {
     if (ctx.body.kind === "json") {
       const body = ctx.body.value;
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("JSON object required");
-      req = Object.assign({}, body);
+      req = { ...body };
+      // The legacy JSON endpoint also accepts metadata encoded as a JSON string.
+      if (typeof req.metadata === "string") req.metadata = JSON.parse(req.metadata);
     } else {
       req = {};
       const fields = ctx.body.fields || {};
@@ -1181,9 +1166,16 @@ protocols.openai_video = {
           throw new Error("metadata must be a JSON object string");
         }
       }
-      if (req.duration !== undefined) req.duration = Number(req.duration);
+      for (const name of ["content", "tools", "generate_audio", "watermark", "camera_fixed", "return_last_frame", "draft", "seed", "frames", "execution_expires_after"]) {
+        if (req[name] === undefined) continue;
+        try {
+          req[name] = JSON.parse(req[name]);
+        } catch (e) {
+          throw new Error(name + " must be JSON");
+        }
+      }
     }
-    const metadata = Object.assign({}, objectValue(req.metadata, "metadata"));
+    const metadata = videoOptions(req);
     const content = metadata.content === undefined ? [] : metadata.content;
     if (!Array.isArray(content)) throw new Error("metadata.content must be an array");
     const files = ctx.body.files || [];
@@ -1193,6 +1185,12 @@ protocols.openai_video = {
     const frame = files[0];
     if (files.length > 1 || (frame && (req.input_reference !== undefined || req.image !== undefined)))
       throw new Error("input_reference must be provided once");
+    const reference = req.input_reference ?? req.image;
+    if (req.input_reference !== undefined && req.image !== undefined) throw new Error("input_reference must be provided once");
+    if (reference !== undefined) {
+      if (typeof reference !== "string" || !trimmed(reference)) throw new Error("input_reference must be a URL");
+      metadata.content = [{ type: "image_url", role: "first_frame", image_url: { url: reference } }].concat(content);
+    }
     if (frame) {
       const mimeType = trimmed(frame.mimeType).toLowerCase().split(/\s*;/, 1)[0];
       if (!/^image\/(png|jpeg|webp)$/.test(mimeType))
@@ -1210,20 +1208,12 @@ protocols.openai_video = {
     const size = trimmed(req.size).toLowerCase();
     if (!metadata.resolution && (SEEDANCE_RESOLUTIONS.includes(size) || /^\d+[x*]\d+$/.test(size)))
       metadata.resolution = normalizeResolution(size);
-    if (Object.keys(metadata).length) req.metadata = metadata;
-    const duration = req.seconds ?? req.duration ?? metadata.duration;
-    if (duration !== undefined) {
-      const seconds = Number(duration);
-      if (seconds !== -1 && (!Number.isInteger(seconds) || seconds <= 0 || seconds > 3600))
-        throw new Error("seconds must be -1 or between 1 and 3600");
-      req.seconds = seconds;
+    if (req.images !== undefined && !Array.isArray(req.images)) throw new Error("images must be an array");
+    const requestBody = { model: ctx.model, metadata };
+    for (const key of ["prompt", "images", "seconds", "size"]) {
+      if (req[key] !== undefined) requestBody[key] = req[key];
     }
-    return {
-      kind: "submit",
-      model: ctx.model,
-      action: frame || req.input_reference || req.image || content.some((item) => item && item.type !== "text") ? "image_to_video" : "text_to_video",
-      requestBody: Object.assign({}, req, { model: ctx.model }),
-    };
+    return videoIntent(requestBody);
   },
   render: function (ctx, task) {
     return legacyRenderers.openai_video(task);

@@ -398,3 +398,24 @@ func TestInitChannelMetaResetsPerAttemptStreamStateAndPreservesRequestState(t *t
 func ptr[T any](value T) *T {
 	return &value
 }
+
+func TestMiniMaxNativeChannelPassThrough(t *testing.T) {
+	for _, tc := range []struct {
+		base   string
+		format types.RelayFormat
+		want   bool
+	}{
+		{"https://api.minimax.cn", types.RelayFormatOpenAI, true},
+		{"https://api.minimax.cn", types.RelayFormatClaude, false},
+		{"https://api.minimax.io/", types.RelayFormatGemini, false},
+		{"https://other.example", types.RelayFormatClaude, true},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, tc.base)
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+		info := &RelayInfo{RelayFormat: tc.format}
+		info.InitChannelMeta(c)
+		assert.Equal(t, tc.want, info.ChannelSetting.PassThroughBodyEnabled, "%s %s", tc.base, tc.format)
+	}
+}

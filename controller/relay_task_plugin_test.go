@@ -134,6 +134,22 @@ func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 	assert.NotContains(t, recorder.Body.String(), "task_id")
 }
 
+func TestLegacyVideoKeepsTaskIDWithPluginDecoder(t *testing.T) {
+	router := gin.New()
+	router.POST("/v1/video/generations", func(c *gin.Context) {
+		c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{
+			Protocol: "openai_video", Operation: pluginruntime.HostProtocolOperation{Name: "create"},
+		})
+		presentTaskSubmission(c, &taskSubmissionOutcome{
+			Result: &relay.TaskSubmitResult{}, Task: &model.Task{TaskID: "task_public", SubmitTime: 456},
+			RelayInfo: &relaycommon.RelayInfo{OriginModelName: "video-model"},
+		})
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil))
+	assert.JSONEq(t, `{"id":"task_public","task_id":"task_public","model":"video-model","status":"queued","created_at":456}`, rec.Body.String())
+}
+
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, false, &events)

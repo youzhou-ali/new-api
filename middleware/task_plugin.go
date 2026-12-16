@@ -404,6 +404,16 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
 	}
 	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
+	// The legacy video DTO drops vendor options before the driver sees them.
+	// Reuse the full decoder only for the providers that support this alias.
+	if len(candidates) == 0 && method == http.MethodPost && path == "/v1/video/generations" {
+		for _, candidate := range generation.LookupEndpointCandidates(method, "/v1/videos", lookupModel) {
+			switch candidate.Plugin.Meta.Key {
+			case "doubao", "hailuo":
+				candidates = append(candidates, candidate)
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		return pluginruntime.PinnedEndpoint{}, false
 	}
