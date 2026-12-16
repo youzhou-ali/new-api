@@ -14,7 +14,7 @@ export const meta = {
     en: "Synthesize speech and transcribe recordings with Doubao Speech",
     zh: "使用豆包语音合成语音和转写录音文件",
   },
-  version: "1.2.0",
+  version: "1.2.1",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
@@ -65,7 +65,8 @@ export const native = {
       if (typeof body.language_code !== "string" || !/^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,12}){0,4})$/.test(body.language_code)) {
         throw new Error("invalid language_code");
       }
-      requestBodyData.languageCode = body.language_code;
+      // Mainland Mandarin is "zh". Keep regional dialects such as "zh-CN-x-sichuan" intact.
+      requestBodyData.languageCode = body.language_code.toLowerCase() === "zh-cn" ? "zh" : body.language_code;
     }
     return { kind: "submit", model: body.model, action: "synthesize_speech", requestBody: requestBodyData };
   },
