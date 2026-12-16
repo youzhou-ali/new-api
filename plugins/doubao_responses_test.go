@@ -300,11 +300,7 @@ func TestDoubaoImageSubmission(t *testing.T) {
 			body, facts, url := submitDoubaoImage(t, plugin, tc.wantAction, resolved["requestBody"].(map[string]any))
 			assert.Equal(t, doubaoBaseURL+"/api/v3/images/generations", url)
 			assert.Equal(t, tc.model, body["model"])
-			assert.NotContains(t, body, "stream")
 			for key, expected := range alibabaObject(t, tc.body) {
-				if key == "stream" {
-					continue
-				}
 				if override, ok := tc.wantBody[key]; ok {
 					expected = override
 				}
@@ -564,6 +560,10 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, float64(-1), alibabaObject(t, value)["requestBody"].(map[string]any)["seconds"])
 		_, err = decode(map[string]any{"model": v20, "prompt": "a cat", "seconds": -2})
+		require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
+		_, err = decode(map[string]any{"prompt": "test", "seconds": 4, "duration": 30})
+		require.ErrorContains(t, err, "seconds and duration must match")
+		_, err = decode(map[string]any{"prompt": "test", "metadata": map[string]any{"duration": 3601}})
 		require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
 	})
 
@@ -969,8 +969,8 @@ func TestDoubaoOpenAIImageProtocol(t *testing.T) {
 			map[string]any{"prompt": "a cat", "size": "2K", "seed": 42, "watermark": false},
 			map[string]any{"n": 1, "response_format": "b64_json", "quality": "high", "user": "u1"}, facts(0, 1, 0, false)},
 		{"1K reserves the lower tier", pro, "generate",
-			map[string]any{"prompt": "a cat", "size": "1K", "output_format": "png"},
-			map[string]any{"response_format": "url", "style": "vivid", "stream": false}, facts(1, 0, 0, false)},
+			map[string]any{"prompt": "a cat", "size": "1K", "output_format": "png", "response_format": "url", "stream": false, "future": map[string]any{"flag": false}},
+			map[string]any{"style": "vivid"}, facts(1, 0, 0, false)},
 		{"group generation with a reference image", lite, "edit",
 			map[string]any{"prompt": "a brand kit", "image": reference, "size": "2K", "sequential_image_generation": "auto", "sequential_image_generation_options": map[string]any{"max_images": 4}, "tools": []any{map[string]any{"type": "web_search"}}},
 			map[string]any{"n": nil}, facts(0, 4, 1, false)},
@@ -1124,4 +1124,73 @@ func TestDoubaoImageEndpointMappingKeepsDeclaredModel(t *testing.T) {
 			assert.Equal(t, map[string]any{"images_up_to_1_5k": float64(0), "images_above_1_5k": float64(1), "input_images": float64(0), "layer_decomposition": false}, alibabaObject(t, facts))
 		})
 	}
+}
+
+func TestDoubaoVideoNativeFields(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const model = "doubao-seedance-1-5-pro-251215"
+	payload := map[string]any{
+		"model": model, "duration": float64(4), "resolution": "480p", "generate_audio": false, "seed": float64(0),
+		"future": map[string]any{"options": []any{nil, false, "text"}},
+		"content": []any{
+			map[string]any{"type": "text", "text": "  first  ", "extra": true},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "asset://first"}, "role": "first_frame"},
+			map[string]any{"type": "text", "text": "second"},
+		},
+	}
+	for _, protocol := range []string{"native", "openai_video", "openai_responses", "multipart"} {
+		t.Run(protocol, func(t *testing.T) {
+			root, path := "protocols", []string{protocol, "decodeRequest"}
+			body := map[string]any{"kind": "json", "value": payload}
+			switch protocol {
+			case "native":
+				root, path = "native", []string{"createTask"}
+			case "multipart":
+				path[0] = "openai_video"
+				content, err := common.Marshal(payload["content"])
+				require.NoError(t, err)
+				body = map[string]any{"kind": "multipart", "fields": map[string][]string{
+					"content": {string(content)}, "generate_audio": {"false"}, "seed": {"0"}, "resolution": {"480p"}, "seconds": {"4"},
+					"metadata_json": {`{"model":"wrong","future":{"options":[null,false,"text"]}}`},
+				}}
+			}
+			decoded, err := plugin.Engine.CallPath(t.Context(), root, path, map[string]any{"model": model, "body": body})
+			require.NoError(t, err)
+			intent := alibabaObject(t, decoded)
+			assert.Equal(t, "image_to_video", intent["action"])
+			driver := map[string]any{"model": model, "requestBody": intent["requestBody"], "baseUrl": doubaoBaseURL}
+			out, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+			require.NoError(t, err)
+			assert.Equal(t, payload, alibabaObject(t, out)["body"])
+			usage, err := plugin.Engine.Call(t.Context(), "extractUsage", driver)
+			require.NoError(t, err)
+			facts := alibabaObject(t, usage)
+			assert.Equal(t, false, facts["generate_audio"])
+			assert.Equal(t, "480p", facts["resolution"])
+		})
+	}
+}
+
+func TestDoubaoVideoDraftPinning(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const model = "doubao-seedance-2-5-260628"
+	decoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": model, "body": map[string]any{"kind": "json", "value": map[string]any{
+			"content":  []any{map[string]any{"type": "draft_task", "draft_task": map[string]any{"id": "public", "extra": false}}},
+			"metadata": map[string]any{"model": "untrusted", "resolution": "720p"}, "resolution": "480p",
+		}},
+	})
+	require.NoError(t, err)
+	intent := alibabaObject(t, decoded)
+	assert.Equal(t, []any{"public"}, intent["originTaskIds"])
+	driver := map[string]any{"model": model, "upstreamModel": "ep-mapped", "requestBody": intent["requestBody"]}
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+	require.ErrorContains(t, err, "origin task is unavailable")
+	driver["originTasks"] = []any{map[string]any{"taskId": "public", "upstreamTaskId": "upstream"}}
+	out, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"model": "ep-mapped", "resolution": "480p",
+		"content": []any{map[string]any{"type": "draft_task", "draft_task": map[string]any{"id": "upstream", "extra": false}}},
+	}, alibabaObject(t, out)["body"])
 }

@@ -67,19 +67,6 @@ const V1_MODELS = [
   "S2V-01",
 ];
 
-// Vendor fields the OpenAI-style requests carry in metadata; the MiniMax body
-// has them at the top level.
-const V1_METADATA_FIELDS = [
-  "prompt_optimizer",
-  "fast_pretreatment",
-  "callback_url",
-  "aigc_watermark",
-  "first_frame_image",
-  "last_frame_image",
-  "subject_reference",
-];
-const H3_METADATA_FIELDS = ["callback_url", "aigc_watermark"];
-
 export const meta = {
   apiVersion: 1,
   key: "hailuo",
@@ -89,7 +76,7 @@ export const meta = {
     en: "MiniMax Hailuo video generation (text-to-video, image-to-video, and MiniMax-H3 multimodal reference)",
     zh: "MiniMax 海螺视频生成（文生视频、图生视频、MiniMax-H3 多模态参考生视频）",
   },
-  version: "1.4.0",
+  version: "1.5.0",
   author: { name: "QuantumNous" },
   channelTypes: [35],
   models: [H3_MODEL].concat(V1_MODELS),
@@ -171,13 +158,26 @@ function plainObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-// The members of source that hold a value.
-function definedFields(source, keys) {
-  const fields = {};
-  for (const key of keys) {
-    if (source[key] !== undefined && source[key] !== null) fields[key] = source[key];
-  }
-  return fields;
+// Normalize only the compatibility envelope. All other fields belong to MiniMax.
+function videoOptions(req) {
+  const { model, prompt, duration, seconds, size, image, images, input_reference, metadata, metadata_json,
+    input, background, stream, stream_options, instructions, store, previous_response_id, conversation, include,
+    tools, tool_choice, parallel_tool_calls, max_tool_calls, max_output_tokens, reasoning, text, truncation,
+    user, safety_identifier, prompt_cache_key, prompt_cache_retention, context_management, top_logprobs,
+    temperature, top_p, service_tier, ...options } = req;
+  if (metadata != null && !plainObject(metadata)) throw new Error("metadata must be an object");
+  return { ...metadata, ...options };
+}
+
+function videoDuration(req, metadata) {
+  const duration = req.duration ?? metadata.duration;
+  if (req.seconds !== undefined && duration !== undefined && Number(req.seconds) !== Number(duration))
+    throw new Error("seconds and duration must match");
+  const value = req.seconds ?? duration;
+  if (value === undefined || value === null || value === "") return undefined;
+  const seconds = Number(value);
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("duration must be between 1 and 3600");
+  return seconds;
 }
 
 // On a New API channel the same plugin answers on another gateway, which
@@ -417,6 +417,7 @@ function h3APIError(body) {
 // Older T2V-01*/I2V-01*/S2V-01 official tables disagree on 1080P support (research: 未验证).
 // Keep those models permissive: duration 6 only, resolution optional.
 function validateHailuoCombo(model, duration, resolution, hasImage) {
+  if (duration === null || duration === "") duration = undefined;
   if (isH3(model)) return;
   if (model === "MiniMax-Hailuo-2.3-Fast" && !hasImage) {
     throw new Error("MiniMax-Hailuo-2.3-Fast supports image-to-video only");
@@ -497,12 +498,9 @@ function nativeBody(ctx) {
 export const native = {
   createTask: function (ctx) {
     const body = nativeBody(ctx);
-    const requestBody = Object.assign(definedFields(body, ["prompt", "duration", "resolution"]), {
-      model: body.model,
-      metadata: definedFields(body, V1_METADATA_FIELDS),
-    });
+    const { model, prompt, duration, resolution, ...metadata } = body;
+    const requestBody = { model, prompt, duration, resolution, metadata };
     const hasImage = hasHailuoImage(requestBody, false);
-    const duration = requestBody.duration === undefined ? undefined : Number(requestBody.duration);
     validateHailuoCombo(body.model, duration, outboundResolution(requestBody, body.model), hasImage);
     return { kind: "submit", model: body.model, action: hasImage ? "image_to_video" : "text_to_video", requestBody: requestBody };
   },
@@ -510,10 +508,8 @@ export const native = {
     const body = nativeBody(ctx);
     if (!Array.isArray(body.content)) throw new Error("content must be an array");
     const content = validateH3Content(body.content);
-    const requestBody = Object.assign(definedFields(body, ["duration", "resolution"]), {
-      model: body.model,
-      metadata: definedFields(body, ["content", "ratio"].concat(H3_METADATA_FIELDS)),
-    });
+    const { model, duration, resolution, ...metadata } = body;
+    const requestBody = { model, duration, resolution, metadata };
     return { kind: "submit", model: body.model, action: h3HasVisualContent(content) ? "image_to_video" : "text_to_video", requestBody: requestBody };
   },
   // MiniMax answers /v1 with a base_resp envelope and /v2 with a bare task_id.
@@ -556,16 +552,11 @@ export function buildSubmitRequest(ctx) {
   const metadata = req.metadata || {};
   if (isH3(model)) {
     const content = h3Content(req);
-    const h3Body = Object.assign(
-      {
-        model: model,
-        content: content,
-        resolution: h3Resolution(req),
-        duration: h3Duration(req),
-        ratio: h3Ratio(req, content),
-      },
-      definedFields(metadata, H3_METADATA_FIELDS)
-    );
+    // These aliases have already been converted to ordered content items.
+    const { first_frame_image, last_frame_image, reference_video, reference_audio, ...options } = metadata;
+    const h3Body = {
+      ...options, model, content, resolution: h3Resolution(req), duration: h3Duration(req), ratio: h3Ratio(req, content),
+    };
     return {
       url: apiRoot(ctx) + "/v2/video_generation",
       method: "POST",
@@ -574,15 +565,9 @@ export function buildSubmitRequest(ctx) {
       action: h3HasVisualContent(content) ? "image_to_video" : "text_to_video",
     };
   }
-  const body = Object.assign(
-    {
-      model: model,
-      prompt: req.prompt || undefined,
-      duration: outboundDuration(req),
-      resolution: outboundResolution(req, model),
-    },
-    definedFields(metadata, V1_METADATA_FIELDS)
-  );
+  const body = {
+    ...metadata, model, prompt: req.prompt ?? undefined, duration: outboundDuration(req), resolution: outboundResolution(req, model),
+  };
   return {
     url: apiRoot(ctx) + "/v1/video_generation",
     method: "POST",
@@ -786,17 +771,19 @@ export const protocols = {
       for (const image of [req.image, req.input_reference].concat(req.images || [], input.images)) {
         if (trimmed(image) && !images.includes(trimmed(image))) images.push(trimmed(image));
       }
-      if (!prompt && images.length === 0) throw new Error("input is required");
-      const metadata = Object.assign({}, req.metadata || {});
+      const metadata = videoOptions(req);
+      if (!prompt && images.length === 0 && !Array.isArray(metadata.content)) throw new Error("input is required");
       if (images.length && !metadata.first_frame_image) metadata.first_frame_image = images[0];
       if (images.length > 1 && !metadata.last_frame_image) metadata.last_frame_image = images[1];
       const requestBody = { model: model, prompt: prompt, metadata: metadata };
       if (images.length) requestBody.images = images;
-      if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.duration = req.seconds;
-      else if (Object.prototype.hasOwnProperty.call(req, "duration")) requestBody.duration = req.duration;
+      const duration = videoDuration(req, metadata);
+      if (duration !== undefined) requestBody.duration = duration;
       if (Object.prototype.hasOwnProperty.call(req, "size")) requestBody.size = req.size;
       else if (Object.prototype.hasOwnProperty.call(req, "resolution")) requestBody.size = req.resolution;
-      return { kind: "submit", model: model, action: images.length ? "image_to_video" : "text_to_video", requestBody: requestBody };
+      const upstream = ctx.upstreamModel || model;
+      const hasImage = isH3(upstream) ? h3HasVisualContent(h3Content(requestBody)) : hasHailuoImage(requestBody, false);
+      return { kind: "submit", model, action: hasImage ? "image_to_video" : "text_to_video", requestBody };
     },
     renderEvents: function (ctx, task, previousState) {
       const status = String(task.status || "UNKNOWN").toUpperCase();
@@ -863,7 +850,9 @@ protocols.openai_video = {
     let inputReferenceFile;
     if (ctx.body.kind === "json") {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
-      req = Object.assign({}, ctx.body.value);
+      req = { ...ctx.body.value };
+      // The legacy JSON endpoint also accepts metadata encoded as a JSON string.
+      if (typeof req.metadata === "string") req.metadata = trimmed(req.metadata) ? JSON.parse(req.metadata) : {};
     } else {
       const first = function (name) {
         const values = (ctx.body.fields || {})[name] || [];
@@ -873,6 +862,10 @@ protocols.openai_video = {
       req = {};
       const fields = ctx.body.fields || {};
       for (const name of Object.keys(fields)) {
+        if (ctx.path === "/v1/video/generations" && name === "images") {
+          req.images = fields.images;
+          continue;
+        }
         req[name] = first(name);
       }
       for (const file of ctx.body.files || []) {
@@ -887,44 +880,60 @@ protocols.openai_video = {
       if (metadataText !== undefined) {
         let parsed;
         try {
-          parsed = JSON.parse(metadataText);
+          parsed = trimmed(metadataText) ? JSON.parse(metadataText) : {};
         } catch (e) {
           throw new Error("metadata must be a JSON object string");
         }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
         req.metadata = parsed;
       }
-      if (req.seconds !== undefined) req.seconds = Number(req.seconds);
-      else if (req.duration !== undefined) req.seconds = Number(req.duration);
+      for (const name of ["content", "subject_reference", "prompt_optimizer", "fast_pretreatment", "aigc_watermark"]) {
+        if (req[name] === undefined) continue;
+        try {
+          req[name] = JSON.parse(req[name]);
+        } catch (e) {
+          throw new Error(name + " must be JSON");
+        }
+      }
     }
-    const seconds = req.seconds === undefined ? req.duration : req.seconds;
-    if (seconds !== undefined) req.duration = Number(seconds);
+    for (const name of ["image", "images", "input_reference", "seconds", "duration"]) {
+      if (req[name] === null || req[name] === "") delete req[name];
+    }
+    if (ctx.path === "/v1/video/generations") {
+      if (req.duration === 0 || req.duration === "0") delete req.duration;
+      if (Array.isArray(req.images) && req.images.length) delete req.image;
+    }
+    if (req.seconds !== undefined && req.duration === undefined && req.metadata) delete req.metadata.duration;
+    const metadata = videoOptions(req);
+    const seconds = videoDuration(req, metadata);
+    req = { model: ctx.model, prompt: req.prompt, input_reference: req.input_reference, image: req.image, images: req.images, size: req.size, metadata };
+    if (seconds !== undefined) req.duration = seconds;
     const comboModel = ctx.upstreamModel || ctx.model;
     if (inputReferenceFile) {
-      const metadata = req.metadata || {};
       if (req.input_reference !== undefined || req.image !== undefined || metadata.first_frame_image !== undefined)
         throw new Error("input_reference must be provided once");
       const frame = { __fileRef: inputReferenceFile.ref, encoding: "dataUrl", maxBytes: 20971520 };
       if (isH3(comboModel) && Array.isArray(metadata.content)) {
-        req.metadata = Object.assign({}, metadata, { content: [h3MediaItem("image_url", frame, "first_frame")].concat(metadata.content) });
+        metadata.content = [h3MediaItem("image_url", frame, "first_frame")].concat(metadata.content);
       } else {
-        req.metadata = Object.assign({}, metadata, { first_frame_image: frame });
+        metadata.first_frame_image = frame;
       }
     } else {
       const image = trimmed(req.input_reference || req.image);
-      if (image) {
-        req.metadata = Object.assign({}, req.metadata || {});
-        if (!req.metadata.first_frame_image) req.metadata.first_frame_image = image;
-      }
+      if (image && !metadata.first_frame_image) metadata.first_frame_image = image;
+    }
+    if (!isH3(comboModel) && req.images !== undefined) {
+      if (!Array.isArray(req.images) || req.images.length > 2) throw new Error("images must be an array of at most two frames");
+      if (req.images.length && !metadata.first_frame_image) metadata.first_frame_image = req.images[0];
+      if (req.images.length > 1 && !metadata.last_frame_image) metadata.last_frame_image = req.images[1];
     }
     const hasImage = isH3(comboModel) ? h3HasVisualContent(h3Content(req)) : hasHailuoImage(req, Boolean(inputReferenceFile));
-    const duration = req.duration === undefined ? undefined : Number(req.duration);
-    validateHailuoCombo(comboModel, duration, outboundResolution(req, comboModel), hasImage);
+    validateHailuoCombo(comboModel, seconds, outboundResolution(req, comboModel), hasImage);
     return {
       kind: "submit",
       model: ctx.model,
       action: hasImage ? "image_to_video" : "text_to_video",
-      requestBody: Object.assign({}, req, { model: ctx.model }),
+      requestBody: req,
     };
   },
   render: function (ctx, task) {

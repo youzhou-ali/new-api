@@ -10,6 +10,7 @@ import (
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
+	dto.FilterExcludeChannel,
 	dto.FilterRequestPath,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
@@ -92,6 +93,8 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterExcludeChannel:
+		return ch.Id != filter.ExcludeChannelID
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "/v1/search" {
 			return constant.SearchChannelType(modelName) != constant.ChannelTypeUnknown &&

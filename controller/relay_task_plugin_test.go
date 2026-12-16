@@ -92,6 +92,25 @@ export function buildSubmitRequest(){return {}} export function parseSubmitRespo
 	assert.JSONEq(t, `{"seconds":5}`, recorder.Header().Get("X-New-Api-Other-Ratios"))
 }
 
+func TestPresentTaskSubmissionStreamsAndClosesAudio(t *testing.T) {
+	const payload = `{"audio_chunks":["YWJj"],"characters":20000}`
+	f, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte(payload), 0)
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/doubao/api/v3/tts/unidirectional", nil)
+	presentTaskSubmission(c, &taskSubmissionOutcome{
+		Result: &relay.TaskSubmitResult{ClientResponse: f}, Task: &model.Task{}, RelayInfo: &relaycommon.RelayInfo{},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.JSONEq(t, payload, rec.Body.String())
+	_, err = f.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
+}
+
 func TestPresentTaskSubmissionFallbackUsesPersistedPublicID(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -134,6 +153,22 @@ func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 	assert.NotContains(t, recorder.Body.String(), "task_id")
 }
 
+func TestLegacyVideoKeepsTaskIDWithPluginDecoder(t *testing.T) {
+	router := gin.New()
+	router.POST("/v1/video/generations", func(c *gin.Context) {
+		c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{
+			Protocol: "openai_video", Operation: pluginruntime.HostProtocolOperation{Name: "create"},
+		})
+		presentTaskSubmission(c, &taskSubmissionOutcome{
+			Result: &relay.TaskSubmitResult{}, Task: &model.Task{TaskID: "task_public", SubmitTime: 456},
+			RelayInfo: &relaycommon.RelayInfo{OriginModelName: "video-model"},
+		})
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil))
+	assert.JSONEq(t, `{"id":"task_public","task_id":"task_public","model":"video-model","status":"queued","created_at":456}`, rec.Body.String())
+}
+
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, false, &events)
@@ -142,13 +177,18 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_insert_failed", taskErr.Code)
@@ -164,13 +204,18 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
@@ -314,14 +359,19 @@ func TestExecuteTaskSubmissionRefundsCancellationBeforeDurableBarrier(t *testing
 	c.Request = c.Request.WithContext(requestContext)
 	info := taskSubmissionRelayInfo(billing)
 
+	audio, err := os.CreateTemp(t.TempDir(), "speech-*")
+	require.NoError(t, err)
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		cancel()
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
+			ClientResponse: audio,
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
+	_, err = audio.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "request_cancelled", taskErr.Code)
@@ -756,6 +806,82 @@ func TestTaskFailureProvenanceAndRedaction(t *testing.T) {
 			if tc.err.StatusCode == http.StatusTooManyRequests {
 				assert.Equal(t, "vendor limited", body.Error.Message)
 				assert.NotEqual(t, tc.err.Message, body.Message)
+			}
+		})
+	}
+}
+
+func TestSeedAudioDeniedResourceSwitchesChannelOnce(t *testing.T) {
+	const name = "seed-audio-1.0"
+	oldCache, oldRetry, oldLog, oldConsume := common.MemoryCacheEnabled, common.RetryTimes, model.LOG_DB, common.LogConsumeEnabled
+	common.MemoryCacheEnabled, common.RetryTimes, common.LogConsumeEnabled = true, 0, false
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, common.RetryTimes, model.LOG_DB, common.LogConsumeEnabled = oldCache, oldRetry, oldLog, oldConsume
+	})
+	for _, tc := range []struct {
+		name                        string
+		backup, pinned, deniedAgain bool
+		want                        []int
+	}{
+		{"no alternative", false, false, false, []int{1}},
+		{"pinned", true, true, false, []int{1}},
+		{"same priority", true, false, false, []int{1, 2}},
+		{"denied twice", true, false, true, []int{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, true, &events)
+			model.LOG_DB = db
+			require.NoError(t, db.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Log{}, &model.User{}))
+			for id, plugin := range []string{"seed-audio", "seed-audio", "unrelated"} {
+				if id == 1 && !tc.backup {
+					continue
+				}
+				setting := `{"task_plugin_key":"` + plugin + `"}`
+				ch := model.Channel{Id: id + 1, Name: plugin, Models: name, Status: common.ChannelStatusEnabled, Group: "default", Type: constant.ChannelTypeTaskPlugin, Key: "fixture", Setting: &setting}
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: ch.Id, Enabled: true}).Error)
+			}
+			model.InitChannelCache()
+			t.Cleanup(func() {
+				require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.Channel{}).Error)
+				require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.Ability{}).Error)
+				model.InitChannelCache()
+			})
+			events = nil
+			c := taskSubmissionTestContext()
+			c.Request = httptest.NewRequest(http.MethodPost, "/doubao/api/v3/tts/create", strings.NewReader("{}"))
+			common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeTaskPlugin)
+			if tc.pinned {
+				service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: 1, Source: dto.PinSourceToken, RetryMode: dto.PinRetrySingleAttempt})
+			}
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			info.OriginModelName = name
+			info.ChannelMeta = nil
+			info.LockedChannel = nil
+			var attempts []int
+			_, failure := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				info.InitChannelMeta(c)
+				attempts = append(attempts, info.ChannelId)
+				if tc.deniedAgain {
+					return nil, service.UpstreamTaskError([]byte(`{"header":{"code":45000030}}`), http.StatusForbidden)
+				}
+				if info.ChannelId == 1 {
+					return nil, service.UpstreamTaskError([]byte(`{"code":45000030,"message":"requested resource not granted"}`), http.StatusForbidden)
+				}
+				return &relay.TaskSubmitResult{Platform: "seed-audio", UpstreamTaskID: "accepted", Quota: 123}, nil
+			})
+			require.Equal(t, tc.want, attempts)
+			if tc.backup && !tc.pinned && !tc.deniedAgain {
+				require.Nil(t, failure)
+				assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+			} else {
+				require.NotNil(t, failure)
+				assert.Equal(t, http.StatusForbidden, failure.StatusCode)
+				assert.Contains(t, failure.Message, "45000030")
+				assert.Equal(t, 1, billing.refunds)
 			}
 		})
 	}

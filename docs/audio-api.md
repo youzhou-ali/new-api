@@ -22,6 +22,8 @@ PACKAPI_BASE_URL=https://relay.cubework.me:8443
 
 ## 用提示词和参考素材生成音频
 
+上游返回 HTTP 403 且错误码是 `45000030` 时，中转站在同一分组内尝试另一个可用的 Seed Audio 渠道，最多切换一次。没有备用渠道或请求已固定渠道时返回原错误。
+
 `text_prompt` 最多 3,000 字符。请求体原样传给豆包，`audio_config` 支持配置格式、采样率、语速、音量、音高和字幕，也可传 `references`、`watermark` 等字段。响应中的 `original_duration` 是计费秒数，`duration` 是后处理后的时长。`url` 是有效期两小时的签名链接，收到后应下载并保存到 Cube 文件存储。下载该链接时无需发送 PackAPI Key。 [豆包音频生成参数](https://docs.volcengine.com/docs/doubao-voice/audio-generation-http?lang=zh)
 
 ```bash
@@ -68,7 +70,9 @@ curl --fail-with-body --silent --show-error \
 
 ## 用指定音色朗读文本
 
-`input` 最多 1,000 字符。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。默认输出为 24 kHz MP3，将每个分片单独解码为二进制，再按顺序拼接。也可用 `pcm`、`ogg_opus`（48 kHz）或仅 2.0 支持的 `wav`，按响应的 `mime_type` 和 `sample_rate` 处理。启用字幕后，`subtitles` 按顺序返回各段的字词及时间戳（秒）。返回结果含 Base64 分片，整份 JSON 上限 8 MiB，长文本使用无压缩音频时建议分段。
+Seed TTS 3.0 的 `input`、`text` 或 `ssml` 单次最多 10,000 个 Unicode 字符，2.0 仍为 1,000 个。可选的 `voice` 使用同一模型查询返回的完整 ID。可选的 `speech_rate` 为 −50 至 100 的整数，默认 0。两版均等上游合成结束后一次返回 JSON，包含 `audio_chunks`、`mime_type`、`sample_rate`、`characters`。默认输出为 24 kHz MP3，逐片解码 Base64 后按顺序拼接。也支持 `pcm`、`ogg_opus`（48 kHz）和仅 2.0 支持的 `wav`。处理 WAV 时请检查每片的文件头，避免直接拼接多个文件头。
+
+3.0 长音频的 Base64 分片由中转站在临时文件中按顺序缓冲，合成和结算完成后返回，随请求释放。上游整条响应上限 1 GiB，字幕等元数据上限 8 MiB。2.0 的 JSON 响应上限仍为 8 MiB。长文建议优先用 MP3 或 Opus，并给客户端留足合成及下载时间。公网入口对此接口的读取超时为 30 分钟。
 
 - [2.0](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) 默认音色为 Vivi（`zh_female_vv_uranus_bigtts`）。
 - [3.0](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming?lang=zh) 默认音色为团子（`multi_female_tuanzi_v3_uranus_bigtts`）。`language_code` 默认为 `auto`，普通话用 `zh`（中转站也接受 `zh-CN`），方言使用完整代码，例如四川话用 `zh-CN-x-sichuan`。详见[语种表](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-language-support?lang=zh)。语速映射到 0.5–2.0 倍。下例请求体换成 `{"model":"doubao-seed-tts-3.0","input":"你好，世界！"}` 即可调用。
@@ -106,7 +110,9 @@ PY
 }
 ```
 
-3.0 使用顶层 `text` 或 `ssml`，二选一。用 `voice` 或 `voice_id` 指定路径中的音色，`model_id` 由中转站设置。可传 `pronunciation_dictionary`、`session_id`、`watermark` 等官方参数。设置 `voice_settings.speed` 时可省略 `speech_rate`。
+3.0 使用顶层 `text` 或 `ssml`，二选一。用 `voice` 或 `voice_id` 指定路径中的音色，`model_id` 由中转站设置。可传 `pronunciation_dictionary`、`session_id`、`watermark` 等官方参数。设置 `voice_settings.speed` 时可省略 `speech_rate`。长文可在每段复用同一个 `session_id`。顶层 `instructions`（字符串数组）、`volume`、`pitch` 和 `fidelity_boost` 会放入 `voice_settings`，顶层 `sample_rate`（含 48000）放入 `output_format`。不传 `fidelity_boost` 时沿用上游默认值，可以显式传 `false`。
+
+3.0 同时指定具体的 `language_code` 和 `enable_subtitle: true` 才开启字幕。省略语种或传 `auto` 会关闭字幕，避免自动识别到不支持字幕的语种时合成失败。`subtitles` 按句保留上游的 `text` 和 `words`，有词级时间时补充 `start_ms`、`end_ms`，均从本次合成音频开头算起。原始词级时间仍以秒为单位。
 
 ```json
 {

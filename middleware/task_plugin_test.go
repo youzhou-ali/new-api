@@ -2424,3 +2424,66 @@ func TestCompressedRelayErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyVideoPreservesOfficialOptions(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	for _, key := range []string{"doubao", "hailuo"} {
+		source, err := builtinplugins.Source(key)
+		require.NoError(t, err)
+		_, err = registry.RegisterFactory(source, jsplugin.Options{Key: key})
+		require.NoError(t, err)
+	}
+	for _, name := range []string{"doubao-seedance-2-0-260128", "MiniMax-H3"} {
+		t.Run(name, func(t *testing.T) {
+			const path = "/v1/video/generations"
+			router := gin.New()
+			router.POST(path, func(c *gin.Context) {
+				c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{Generation: registry.Generation()})
+			}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+				body := c.GetStringMap("task_request")
+				require.Equal(t, name, body["model"])
+				metadata := body["metadata"].(map[string]any)
+				if body["prompt"] == "frames" {
+					assert.Equal(t, []any{"https://example.com/first", "https://example.com/last"}, body["images"])
+					c.Status(http.StatusNoContent)
+					return
+				}
+				if body["prompt"] == "hello" {
+					c.Status(http.StatusNoContent)
+					return
+				}
+				assert.Equal(t, false, metadata["future"])
+				assert.Len(t, metadata["content"], 1)
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"`+name+`","future":false,"metadata":"{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+			for _, tc := range []struct {
+				mime, data string
+				status     int
+			}{
+				{"application/json", `{"model":"` + name + `","prompt":"hello","image":"","images":null,"metadata":"","duration":0,"seconds":null}`, 204},
+				{"application/x-www-form-urlencoded", "model=" + name + "&prompt=hello&duration=0&metadata=", 204},
+				{"application/x-www-form-urlencoded", "model=" + name + "&prompt=frames&images=https://example.com/first&images=https://example.com/last", 204},
+				{"application/json", `{"model":"` + name + `","prompt":"hello","metadata":null}`, 204},
+				{"application/json", `{"model":"` + name + `","content":"invalid","seconds":4,"duration":5}`, 400},
+			} {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.data))
+				req.Header.Set("Content-Type", tc.mime)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				if tc.status == 400 {
+					var response map[string]any
+					require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+					assert.NotEmpty(t, response["message"])
+					assert.NotEmpty(t, response["code"])
+					assert.Contains(t, response, "data")
+				}
+			}
+		})
+	}
+}

@@ -18,9 +18,11 @@ Seedance 的 `-1` 让模型决定时长，视频编辑时则沿用参考视频�
 
 ## 文生视频和参考素材
 
-三个模型都从顶层 `prompt` 读提示词。文生视频用 JSON 提交 `model`、`prompt`、`seconds` 和 `size`，可在 `metadata.ratio` 指定宽高比，例如 `16:9`。Seedance 可以通过 `metadata.generate_audio` 控制是否生成声音。
+Seedance 和海螺支持直接提交官方 JSON。原生创建路径分别为 `POST /doubao/api/v3/contents/generations/tasks`、`POST /hailuo/v1/video_generation` 和 H3 的 `POST /hailuo/v2/video_generation`。保留官方字段的层级和 `content` 顺序，模型映射、鉴权、草稿任务 ID 和计费由中转站处理。模型是否已启用以 `/v1/models` 为准。
 
-素材用 `metadata.content` 数组传入，每项的 URL 放在对应类型的嵌套对象内。
+`POST /v1/videos` 和旧的 `POST /v1/video/generations` 也接受顶层官方参数。例如 Seedance 可以直接传 `content`、`duration`、`resolution`、`generate_audio: false` 和 `seed: 0`。已有的 `prompt`、`seconds`、`size` 和 `metadata` 写法仍可用。同名扩展字段以顶层为准。Seedance 的 `content` 已含文本时优先用该文本。旧入口同时传 `image` 和非空 `images` 时使用 `images`。顶层 `seconds` 和 `duration` 同时提供时必须一致，均优先于 `metadata.duration`。
+
+素材通过 `content` 或 `metadata.content` 数组传入，每项的 URL 放在对应类型的嵌套对象内。
 
 | 用途 | `type` | `role` | URL 字段 |
 | --- | --- | --- | --- |

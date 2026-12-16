@@ -266,6 +266,17 @@ func (info *RelayInfo) RequestedImageCount() int {
 	return 1
 }
 
+func (meta *ChannelMeta) IsMiniMaxOpenAI() bool {
+	if meta.ChannelType != constant.ChannelTypeOpenAI {
+		return false
+	}
+	switch strings.TrimRight(meta.ChannelBaseUrl, "/") {
+	case "https://api.minimax.cn", "https://api.minimax.io", "https://api.minimaxi.com":
+		return true
+	}
+	return false
+}
+
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ResponseModel = nil
 	info.FinalRequestRelayFormat = ""
@@ -313,6 +324,14 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	channelOtherSettings, ok := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
 	if ok {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
+	}
+
+	// Only enable raw MiniMax requests on native endpoints that also apply
+	// the paid-tier policy. Claude and Gemini bodies still need conversion.
+	if channelMeta.ChannelSetting.PassThroughBodyEnabled && channelMeta.IsMiniMaxOpenAI() {
+		channelMeta.ChannelSetting.PassThroughBodyEnabled =
+			(info.RelayFormat == types.RelayFormatOpenAI && (info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions)) ||
+				(info.RelayFormat == types.RelayFormatOpenAIResponses && info.RelayMode == relayconstant.RelayModeResponses)
 	}
 
 	if channelType == constant.ChannelTypeAdvancedCustom &&

@@ -864,3 +864,54 @@ func TestHailuoThroughNewAPIGateway(t *testing.T) {
 		}
 	})
 }
+
+func TestHailuoNativeFields(t *testing.T) {
+	plugin := loadHailuoPlugin(t)
+	for _, tc := range []struct {
+		model, decoder string
+		payload        map[string]any
+	}{
+		{"MiniMax-Hailuo-02", "createTask", map[string]any{"prompt": "first", "duration": float64(6), "resolution": "768P", "prompt_optimizer": false}},
+		{"MiniMax-H3", "createH3Task", map[string]any{"content": []any{map[string]any{"type": "text", "text": "first"}}, "ratio": "9:16", "duration": float64(5), "resolution": "2K"}},
+	} {
+		tc.payload["model"] = tc.model
+		tc.payload["future"] = map[string]any{"keys": []any{false, float64(0), nil}}
+		for _, protocol := range []string{"native", "openai_video", "openai_responses"} {
+			t.Run(tc.model+"/"+protocol, func(t *testing.T) {
+				root, path := "protocols", []string{protocol, "decodeRequest"}
+				if protocol == "native" {
+					root, path = "native", []string{tc.decoder}
+				}
+				decoded, err := plugin.Engine.CallPath(t.Context(), root, path, map[string]any{"model": tc.model, "body": map[string]any{"kind": "json", "value": tc.payload}})
+				require.NoError(t, err)
+				intent := alibabaObject(t, decoded)
+				driver := map[string]any{"upstreamModel": tc.model, "requestBody": intent["requestBody"]}
+				out := callHailuoHook(t, plugin, "buildSubmitRequest", driver)
+				assert.Equal(t, tc.payload, out["body"])
+				usage := callHailuoHook(t, plugin, "extractUsage", driver)
+				assert.Equal(t, tc.payload["resolution"], usage["resolution"])
+				assert.Equal(t, tc.payload["duration"], usage["seconds"])
+			})
+		}
+	}
+}
+
+func TestHailuoVideoFrameAliases(t *testing.T) {
+	plugin := loadHailuoPlugin(t)
+	const model = "MiniMax-Hailuo-02"
+	for _, body := range []map[string]any{
+		{"kind": "json", "value": map[string]any{"model": model, "prompt": "moving", "metadata": nil, "images": []any{"https://a.test/first", "https://a.test/last"}}},
+		{"kind": "multipart", "fields": map[string][]string{"prompt": {"moving"}, "images": {"https://a.test/first", "https://a.test/last"}}},
+	} {
+		decoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"path": "/v1/video/generations", "body": body, "model": model,
+		})
+		require.NoError(t, err)
+		intent := alibabaObject(t, decoded)
+		out := callHailuoHook(t, plugin, "buildSubmitRequest", map[string]any{"upstreamModel": model, "requestBody": intent["requestBody"]})
+		outBody := alibabaObject(t, out["body"])
+		assert.Equal(t, "https://a.test/first", outBody["first_frame_image"])
+		assert.Equal(t, "https://a.test/last", outBody["last_frame_image"])
+		assert.Equal(t, "image_to_video", out["action"])
+	}
+}

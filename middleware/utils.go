@@ -24,13 +24,17 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		StatusCode: statusCode,
 	}) {
 		codeStr = common.MarkLocalError(c, statusCode, codeStr)
-		c.JSON(statusCode, gin.H{
+		body := gin.H{
 			"error": gin.H{
 				"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
 				"type":    "new_api_error",
 				"code":    codeStr,
 			},
-		})
+		}
+		if _, pinned := c.Get(pluginruntime.ContextKeyPinnedEndpoint); pinned && c.FullPath() == "/v1/video/generations" {
+			body["code"], body["message"], body["data"] = codeStr, message, nil
+		}
+		c.JSON(statusCode, body)
 	}
 	c.Abort()
 	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))

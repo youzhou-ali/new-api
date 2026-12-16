@@ -18,9 +18,80 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
 )
+
+// Chat, legacy completions and Responses share the same paid-tier policy.
+// Responses includes usage in its terminal event and has no stream_options.
+func passthroughTextBody(storage common.BodyStorage, info *relaycommon.RelayInfo, includeUsage bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if !info.IsMiniMaxOpenAI() {
+		body := common.NewReplayableBodyReader(storage)
+		return body, io.NopCloser(body), nil
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	raw, err = miniMaxRequestBody(raw, info.RelayMode, includeUsage, info.ChannelOtherSettings.AllowServiceTier)
+	if err != nil {
+		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	body, closer, err := relaycommon.NewOutboundJSONBody(raw)
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	return body, closer, nil
+}
+
+// Keep vendor extensions and message bytes intact. The gateway needs the
+// upstream usage for settlement even when the client hides the usage chunk.
+func miniMaxRequestBody(raw []byte, mode int, stream, allowTier bool) ([]byte, error) {
+	var err error
+	if !allowTier && gjson.GetBytes(raw, "service_tier").Exists() {
+		raw, err = sjson.DeleteBytes(raw, "service_tier")
+		if err != nil || gjson.GetBytes(raw, "service_tier").Exists() {
+			return nil, fmt.Errorf("invalid service_tier")
+		}
+	}
+	if stream {
+		raw, err = sjson.SetBytes(raw, "stream_options.include_usage", true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Inspect every occurrence, including case variants. A queued Response
+	// can finish after settlement and we cannot collect its usage later.
+	options, usage := 0, 0
+	gjson.ParseBytes(raw).ForEach(func(k, v gjson.Result) bool {
+		switch {
+		case strings.EqualFold(k.Str, "service_tier") && k.Str != "service_tier":
+			err = fmt.Errorf("invalid service_tier")
+		case mode == relayconstant.RelayModeResponses && strings.EqualFold(k.Str, "background"):
+			if v.Type != gjson.False && v.Type != gjson.Null {
+				err = fmt.Errorf("MiniMax Responses does not support background execution on this relay")
+			}
+		case stream && strings.EqualFold(k.Str, "stream_options"):
+			options++
+			v.ForEach(func(key, value gjson.Result) bool {
+				if strings.EqualFold(key.Str, "include_usage") {
+					usage++
+				}
+				return true
+			})
+		}
+		return err == nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if stream && (options != 1 || usage != 1) {
+		return nil, fmt.Errorf("invalid stream_options")
+	}
+	return raw, nil
+}
 
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
@@ -107,7 +178,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				logger.LogDebug(c, "requestBody: %s", debugBytes)
 			}
 		}
-		requestBody = common.NewReplayableBodyReader(storage)
+		body, closer, apiErr := passthroughTextBody(storage, info, lo.FromPtrOr(request.Stream, false))
+		if apiErr != nil {
+			return apiErr
+		}
+		defer closer.Close()
+		requestBody = body
 	} else {
 		convertedRequest, err := adaptor.ConvertOpenAIRequest(c, info, request)
 		if err != nil {
