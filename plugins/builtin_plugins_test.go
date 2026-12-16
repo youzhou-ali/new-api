@@ -169,11 +169,13 @@ func TestDoubaoSpeechAcceptsCatalogVoiceIDs(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err)
-		raw, err := common.Marshal(value)
+		submit, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"model": "seed-tts-2.0", "baseUrl": "https://openspeech.bytedance.com", "apiKey": "test-key",
+			"requestBody": value.(map[string]any)["requestBody"],
+		})
 		require.NoError(t, err)
-		var decoded struct{ RequestBody struct{ Speaker string } }
-		require.NoError(t, common.Unmarshal(raw, &decoded))
-		assert.Equal(t, voice, decoded.RequestBody.Speaker)
+		body := submit.(map[string]any)["body"].(map[string]any)
+		assert.Equal(t, voice, body["req_params"].(map[string]any)["speaker"])
 	}
 }
 

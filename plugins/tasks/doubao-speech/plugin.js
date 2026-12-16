@@ -14,7 +14,7 @@ export const meta = {
     en: "Synthesize speech and transcribe recordings with Doubao Speech",
     zh: "使用豆包语音合成语音和转写录音文件",
   },
-  version: "1.2.1",
+  version: "1.3.0",
   author: { name: "PackAPI" },
   icon: "Doubao.Color",
   baseUrl: "https://openspeech.bytedance.com",
@@ -47,42 +47,130 @@ function requestBody(ctx, ...models) {
   return body;
 }
 
-export const native = {
-  speak(ctx) {
-    const body = requestBody(ctx, TTS, TTS3);
-    const v3 = body.model === TTS3;
-    const text = body.input;
-    if (typeof text !== "string" || !text.trim() || Array.from(text).length > MAX_CHARACTERS) {
+// Keep the complete provider JSON. Move only relay shortcuts to their native
+// location before validation so billing and submission read the same values.
+function optionalObject(value, name) {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(name + " must be an object");
+  return value;
+}
+
+function moveFields(source, target, keys) {
+  for (const key of keys) {
+    if (source[key] === undefined) continue;
+    if (target[key] !== undefined && source[key] !== target[key]) throw new Error("conflicting " + key);
+    target[key] = source[key];
+    delete source[key];
+  }
+}
+
+function resolveAlias(name, ...values) {
+  const supplied = values.filter(v => v !== undefined);
+  if (supplied.some(v => v !== supplied[0])) throw new Error("conflicting " + name);
+  return supplied[0];
+}
+
+function audioOutput(body, output, v3) {
+  moveFields(body, output, ["format", "sample_rate", "bit_rate"]);
+  if (output.format === undefined) output.format = "mp3";
+  if (!["mp3", "pcm", "ogg_opus"].includes(output.format) && (v3 || output.format !== "wav")) throw new Error("invalid audio format");
+  const opus = output.format === "ogg_opus";
+  if (output.sample_rate === undefined) output.sample_rate = opus ? 48000 : 24000;
+  if (![8000, 16000, 22050, 24000, 32000, 44100, 48000].includes(output.sample_rate) || (opus && output.sample_rate !== 48000)) {
+    throw new Error("invalid sample_rate for audio format");
+  }
+  return output;
+}
+
+function speechRequest(payload) {
+  const { model, input, voice, voice_id, speaker, speech_rate, ...body } = payload;
+  const v3 = model === TTS3;
+  const params = v3 ? body : optionalObject(body.req_params, "req_params");
+  if (!v3) moveFields(body, params, ["text", "ssml", "audio_params", "additions"]);
+  const text = resolveAlias("text", input, params.text);
+  if (text !== undefined) params.text = text;
+  if (v3 && text !== undefined && params.ssml !== undefined) throw new Error("use either text or ssml");
+  for (const value of [text, params.ssml]) {
+    if (value !== undefined && (typeof value !== "string" || !value.trim() || Array.from(value).length > MAX_CHARACTERS)) {
       throw new Error("input must contain 1 to 1000 characters");
     }
-    const speaker = body.voice === undefined ? (v3 ? DEFAULT_VOICE_V3 : DEFAULT_VOICE) : body.voice;
-    const voicePattern = v3 ? /^[A-Za-z0-9_\p{Script=Han}-]{1,100}$/u : /^[A-Za-z0-9_-]{1,100}$/;
-    if (typeof speaker !== "string" || !voicePattern.test(speaker)) throw new Error("invalid voice ID");
-    const speechRate = body.speech_rate === undefined ? 0 : body.speech_rate;
-    if (!Number.isInteger(speechRate) || speechRate < -50 || speechRate > 100) throw new Error("speech_rate must be an integer from -50 to 100");
-    const requestBodyData = { text, speaker, speechRate };
-    if (v3 && body.language_code !== undefined) {
-      if (typeof body.language_code !== "string" || !/^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,12}){0,4})$/.test(body.language_code)) {
-        throw new Error("invalid language_code");
-      }
-      // Mainland Mandarin is "zh". Keep regional dialects such as "zh-CN-x-sichuan" intact.
-      requestBodyData.languageCode = body.language_code.toLowerCase() === "zh-cn" ? "zh" : body.language_code;
+  }
+  if (text === undefined && params.ssml === undefined) throw new Error("input, text or ssml required");
+  const id = resolveAlias("voice", voice, voice_id, speaker, params.speaker);
+  const selected = id === undefined ? (v3 ? DEFAULT_VOICE_V3 : DEFAULT_VOICE) : id;
+  const voicePattern = v3 ? /^[A-Za-z0-9_\p{Script=Han}-]{1,100}$/u : /^[A-Za-z0-9_-]{1,100}$/;
+  if (typeof selected !== "string" || !voicePattern.test(selected)) throw new Error("invalid voice ID");
+
+  if (v3) {
+    if (body.model_id !== undefined && body.model_id !== TTS3) throw new Error("model_id must match model");
+    body.model_id = TTS3;
+    if (body.language_code === undefined) body.language_code = "auto";
+    if (typeof body.language_code !== "string" || !/^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,12}){0,4})$/.test(body.language_code)) {
+      throw new Error("invalid language_code");
     }
-    return { kind: "submit", model: body.model, action: "synthesize_speech", requestBody: requestBodyData };
+    if (body.language_code.toLowerCase() === "zh-cn") body.language_code = "zh";
+    body.output_format = audioOutput(body, optionalObject(body.output_format, "output_format"), true);
+    const settings = optionalObject(body.voice_settings, "voice_settings");
+    moveFields(body, settings, ["speed", "volume", "pitch", "instructions", "similarity_boost", "fidelity_boost", "dialect_boost"]);
+    if (speech_rate !== undefined) {
+      validateRate(speech_rate);
+      settings.speed = resolveAlias("speed", settings.speed, (100 + speech_rate) / 100);
+    }
+    if (settings.speed === undefined) settings.speed = 1;
+    if (!Number.isFinite(settings.speed) || settings.speed < 0.5 || settings.speed > 2) throw new Error("invalid voice_settings.speed");
+    body.voice_settings = settings;
+    return { speaker: selected, body };
+  }
+
+  params.speaker = selected;
+  const audio = optionalObject(params.audio_params, "req_params.audio_params");
+  moveFields(body, audio, ["loudness_rate", "emotion", "emotion_scale", "enable_subtitle"]);
+  const rate = resolveAlias("speech_rate", speech_rate, audio.speech_rate);
+  audio.speech_rate = rate === undefined ? 0 : rate;
+  validateRate(audio.speech_rate);
+  params.audio_params = audioOutput(body, audio, false);
+  const additions = ["context_texts", "explicit_dialect", "explicit_language", "post_process", "pronunciation_dict", "section_id", "silence_duration"];
+  if (additions.some(key => body[key] !== undefined)) {
+    const extra = typeof params.additions === "string" ? JSON.parse(params.additions) : params.additions;
+    params.additions = optionalObject(extra, "additions");
+    moveFields(body, params.additions, additions);
+  }
+  if (params.additions !== undefined && typeof params.additions !== "string") {
+    params.additions = JSON.stringify(optionalObject(params.additions, "additions"));
+  }
+  body.req_params = params;
+  return { body };
+}
+
+function validateRate(rate) {
+  if (!Number.isInteger(rate) || rate < -50 || rate > 100) throw new Error("speech_rate must be an integer from -50 to 100");
+}
+
+export const native = {
+  speak(ctx) {
+    const payload = requestBody(ctx, TTS, TTS3);
+    return { kind: "submit", model: payload.model, action: "synthesize_speech", requestBody: speechRequest(payload) };
   },
   speech(_ctx, task) { return task.data; },
   transcribe(ctx) {
-    const body = requestBody(ctx, ASR);
-    if (typeof body.audio_url !== "string" || body.audio_url.length > 4096 || !/^https:\/\/[^\s]+$/i.test(body.audio_url)) {
+    const { model, audio_url, ...body } = requestBody(ctx, ASR);
+    const audio = optionalObject(body.audio, "audio");
+    audio.url = resolveAlias("audio URL", audio_url, audio.url);
+    if (typeof audio.url !== "string" || audio.url.length > 4096 || !/^https:\/\/[^\s]+$/i.test(audio.url)) {
       throw new Error("audio_url must be an HTTPS file URL");
     }
-    if (!["mp3", "wav", "ogg", "m4a", "aac"].includes(body.format)) throw new Error("format must be mp3, wav, ogg, m4a, or aac");
-    const audio = { url: body.audio_url, format: body.format };
-    if (body.language !== undefined) {
-      if (typeof body.language !== "string" || !/^[a-z]{2,3}-[A-Z]{2}$/.test(body.language)) throw new Error("language must be a language-region code");
-      audio.language = body.language;
+    moveFields(body, audio, ["format", "language", "codec", "rate", "bits", "channel"]);
+    if (!["mp3", "wav", "ogg", "m4a", "aac", "spx", "amr", "raw"].includes(audio.format)) throw new Error("invalid audio format");
+    if (audio.language !== undefined && audio.language !== "" && (typeof audio.language !== "string" || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(audio.language))) {
+      throw new Error("invalid audio language");
     }
-    return { kind: "submit", model: ASR, action: "transcribe_audio", requestBody: { audio, requestId: utils.uuid() } };
+    const request = optionalObject(body.request, "request");
+    moveFields(body, request, ["model_name", "ssd_version", "corpus", "vad_segment", "end_window_size", "sensitive_words_filter"]);
+    moveFields(body, request, Object.keys(body).filter(k => /^(enable_|show_)/.test(k)));
+    if (request.model_name !== undefined && request.model_name !== "bigmodel") throw new Error("model_name must be bigmodel");
+    body.audio = audio;
+    body.request = { model_name: "bigmodel", enable_itn: true, enable_punc: true, show_utterances: true, ...request };
+    return { kind: "submit", model, action: "transcribe_audio", requestBody: { body, requestId: utils.uuid() } };
   },
   transcription(_ctx, task) {
     const status = { SUCCESS: "completed", FAILURE: "failed", IN_PROGRESS: "in_progress" }[task.status] || "queued";
@@ -90,13 +178,15 @@ export const native = {
     if (status === "completed") {
       const result = task.data.result;
       out.text = result.text;
+      if (result.additions !== undefined) out.additions = result.additions;
       out.duration_seconds = task.data.audio_info.duration / 1000;
       out.utterances = [];
       if (Array.isArray(result.utterances)) {
         for (const part of result.utterances) {
           if (!part || typeof part.text !== "string" || !Number.isInteger(part.start_time) || !Number.isInteger(part.end_time)
               || part.start_time < 0 || part.end_time <= part.start_time) continue;
-          out.utterances.push({ start_ms: part.start_time, end_ms: part.end_time, text: part.text });
+          const { start_time, end_time, ...details } = part;
+          out.utterances.push({ ...details, start_ms: start_time, end_ms: end_time });
         }
       }
     } else if (status === "failed") {
@@ -120,11 +210,7 @@ export function buildSubmitRequest(ctx) {
       url: base + "/api/v3/text-to-speech/" + encodeURIComponent(req.speaker) + "/streaming",
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Api-Key": ctx.apiKey, "X-Request-Id": utils.uuid() },
-      body: {
-        model_id: TTS3, text: req.text, language_code: req.languageCode || "auto",
-        output_format: { format: "mp3", sample_rate: 24000 },
-        voice_settings: { speed: (100 + req.speechRate) / 100 },
-      },
+      body: req.body,
     };
   }
   if (ctx.model === TTS) {
@@ -132,14 +218,14 @@ export function buildSubmitRequest(ctx) {
       url: ctx.baseUrl + "/api/v3/tts/unidirectional",
       method: "POST",
       headers: { ...headers(ctx, TTS, utils.uuid()), "X-Control-Require-Usage-Tokens-Return": "*" },
-      body: { req_params: { text: req.text, speaker: req.speaker, audio_params: { format: "mp3", sample_rate: 24000, speech_rate: req.speechRate } } },
+      body: req.body,
     };
   }
   return {
     url: ctx.baseUrl + "/api/v3/auc/bigmodel/submit",
     method: "POST",
     headers: { ...headers(ctx, ASR, req.requestId), "X-Api-Sequence": "-1" },
-    body: { audio: req.audio, request: { model_name: "bigmodel", enable_itn: true, enable_punc: true, show_utterances: true } },
+    body: req.body,
   };
 }
 
@@ -151,15 +237,19 @@ function asrCode(resp) {
 }
 
 // TTS 3.0 bills input characters. Its JSONL final event has no usage.text_words.
-function v3Characters(text) {
+function v3Characters(body) {
+  const text = body.ssml === undefined ? body.text : body.ssml;
   let units = 0;
   for (const ch of text) units += /\p{Script=Han}/u.test(ch) ? 2 : 1;
   return units;
 }
 
 export function extractUsage(ctx) {
-  if (ctx.model === TTS3) return { kilochars: v3Characters(ctx.requestBody.text) / 1000 };
-  if (ctx.model === TTS) return { kilochars: Array.from(ctx.requestBody.text).length / 1000 };
+  if (ctx.model === TTS3) return { kilochars: v3Characters(ctx.requestBody.body) / 1000 };
+  if (ctx.model === TTS) {
+    const params = ctx.requestBody.body.req_params;
+    return { kilochars: Array.from(params.ssml === undefined ? params.text : params.ssml).length / 1000 };
+  }
   return { hours: MAX_ASR_HOURS };
 }
 
@@ -170,13 +260,21 @@ export function parseSubmitResponse(ctx, resp) {
     return { taskId: upstreamId };
   }
   if (typeof resp.body !== "string") throw new Error("invalid Doubao speech response");
+  const body = ctx.requestBody.body;
+  const output = ctx.model === TTS3 ? body.output_format : body.req_params.audio_params;
   const chunks = [];
+  const subtitles = [];
   let characters;
   for (const line of resp.body.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const part = JSON.parse(line);
     if (ctx.model === TTS3) {
-      if (part.event === "ready" || part.event === "alignment") continue;
+      if (part.event === "ready") continue;
+      if (part.event === "alignment") {
+        const { event, ...sentence } = part;
+        subtitles.push(sentence);
+        continue;
+      }
       if (part.event === "audio" && typeof part.audio === "string" && part.audio) {
         chunks.push(part.audio);
         continue;
@@ -184,11 +282,12 @@ export function parseSubmitResponse(ctx, resp) {
       if (part.event === "final" && part.is_final === true && part.reason === "TTS_STREAM_FINAL_REASON_CLOSED") {
         // Some successful streams omit usage. Keep the reservation in that case.
         characters = part.usage && part.usage.characters !== undefined
-          ? part.usage.characters : v3Characters(ctx.requestBody.text);
+          ? part.usage.characters : v3Characters(body);
         break;
       }
       throw new Error("Doubao TTS 3.0 synthesis failed");
     }
+    if (part.sentence) subtitles.push(part.sentence);
     if (part.code === 20000000) {
       characters = part.usage && part.usage.text_words;
       break;
@@ -199,9 +298,12 @@ export function parseSubmitResponse(ctx, resp) {
   if (!chunks.length || !Number.isInteger(characters) || characters < 0 || characters > MAX_CHARACTERS * (ctx.model === TTS3 ? 2 : 1)) {
     throw new Error("Doubao did not return audio and valid character usage");
   }
+  const mime = { mp3: "audio/mpeg", wav: "audio/wav", pcm: "audio/pcm", ogg_opus: "audio/ogg" };
+  const taskData = { audio_chunks: chunks, mime_type: mime[output.format], sample_rate: output.sample_rate, characters };
+  if (subtitles.length || output.enable_subtitle || body.enable_subtitle) taskData.subtitles = subtitles;
   return {
     taskId: ctx.publicTaskId,
-    taskData: { audio_chunks: chunks, mime_type: "audio/mpeg", sample_rate: 24000, characters },
+    taskData,
     immediate: { status: "SUCCESS", progress: "100%" },
   };
 }
