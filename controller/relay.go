@@ -6,7 +6,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -31,7 +30,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/tidwall/gjson"
 )
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
@@ -577,10 +575,7 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
-	// A provider-declared resource denial happens before generation. Allow
-	// one different channel even when generic retries are disabled.
-	var fallback *model.Channel
-	for ; fallback != nil || retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
@@ -589,15 +584,10 @@ func executeTaskSubmissionWith(
 		}
 		var channel *model.Channel
 
-		usingFallback := fallback != nil
-		lockedCh, _ := relayInfo.LockedChannel.(*model.Channel)
-		if usingFallback {
-			lockedCh, fallback = fallback, nil
-		}
-		if lockedCh != nil {
+		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			channel = lockedCh
 			policy.BeginAttempt(channel, relayInfo.UsingGroup)
-			if usingFallback || retryParam.GetRetry() > 0 {
+			if retryParam.GetRetry() > 0 {
 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
 					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
 					break
@@ -642,16 +632,6 @@ func executeTaskSubmissionWith(
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
-		if usingFallback {
-			decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "system"}
-		} else if relayInfo.OriginModelName == "seed-audio-1.0" && taskErr.UpstreamResponse &&
-			taskErr.StatusCode == http.StatusForbidden && seedAudioResourceDenied(taskErr.Message) {
-			fallback = seedAudioFallback(c, relayInfo, channel.Id, taskErr)
-			decision = service.PolicyDecision{Action: "stop", Reason: "resource_not_granted", Source: "upstream"}
-			if fallback != nil {
-				decision.Action = "retry"
-			}
-		}
 		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
 		if !taskErr.LocalError {
 			processChannelError(c,
@@ -942,31 +922,6 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 		err = errors.New(taskErr.Message)
 	}
 	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
-}
-
-func seedAudioResourceDenied(message string) bool {
-	code := gjson.Get(message, "code")
-	if !code.Exists() {
-		code = gjson.Get(message, "header.code")
-	}
-	return code.String() == "45000030"
-}
-
-// Preserve model/group permissions, plugin identity, pins and strict affinity.
-// Keep the original 403 if no distinct authorized channel is available.
-func seedAudioFallback(c *gin.Context, info *relaycommon.RelayInfo, failedID int, failure *taskdto.TaskError) *model.Channel {
-	constraints := service.GetChannelConstraints(c)
-	if failure.NoRetry || info.LockedChannel != nil || len(constraints.Pins) > 0 || service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
-		return nil
-	}
-	filters := append(slices.Clone(constraints.Filters),
-		taskdto.ChannelFilter{Kind: taskdto.FilterExcludeChannel, ExcludeChannelID: failedID},
-		taskdto.ChannelFilter{Kind: taskdto.FilterTaskPluginIdentity, TaskPluginKey: "seed-audio"})
-	channel, err := model.GetRandomSatisfiedChannel(info.UsingGroup, info.OriginModelName, 0, filters)
-	if err != nil || channel == nil || channel.Id == failedID || channel.Status != common.ChannelStatusEnabled {
-		return nil
-	}
-	return channel
 }
 
 // decideTaskRetry is the single retry decision for task submissions. The

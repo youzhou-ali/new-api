@@ -22,8 +22,6 @@ PACKAPI_BASE_URL=https://relay.cubework.me:8443
 
 ## 用提示词和参考素材生成音频
 
-上游返回 HTTP 403 且错误码是 `45000030` 时，中转站在同一分组内尝试另一个可用的 Seed Audio 渠道，最多切换一次。没有备用渠道或请求已固定渠道时返回原错误。
-
 `text_prompt` 最多 3,000 字符。请求体原样传给豆包，`audio_config` 支持配置格式、采样率、语速、音量、音高和字幕，也可传 `references`、`watermark` 等字段。响应中的 `original_duration` 是计费秒数，`duration` 是后处理后的时长。`url` 是有效期两小时的签名链接，收到后应下载并保存到 Cube 文件存储。下载该链接时无需发送 PackAPI Key。 [豆包音频生成参数](https://docs.volcengine.com/docs/doubao-voice/audio-generation-http?lang=zh)
 
 ```bash
