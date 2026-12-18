@@ -459,7 +459,12 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	// Ark returns headers only after completing the synchronous audio job.
+	var minHeaderTimeout time.Duration
+	if info.OriginModelName == appconstant.SeedAudio15Model || info.UpstreamModelName == appconstant.SeedAudio15Model {
+		minHeaderTimeout = 30 * time.Minute
+	}
+	client, err := service.GetHttpClientWithMinHeaderTimeout(info.ChannelSetting.Proxy, info.ChannelSetting, minHeaderTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}

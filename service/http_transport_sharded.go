@@ -116,6 +116,7 @@ func applyHTTPTransportPolicy(transport *http.Transport, policy HTTPTransportPol
 	if transport == nil {
 		return
 	}
+	transport.ResponseHeaderTimeout = max(transport.ResponseHeaderTimeout, policy.minHeaderTimeout)
 	if policy.Protocol == dto.HTTPProtocolHTTP1 {
 		applyHTTP1Force(transport)
 		return

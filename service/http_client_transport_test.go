@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -308,6 +309,29 @@ func TestHTTPClientCachePolicyAndCompatibility(t *testing.T) {
 	proxyInsecure, err := GetHttpClientWithProxySettings(proxyA, dto.ChannelSettings{TLSInsecureSkipVerify: true})
 	require.NoError(t, err)
 	assert.NotSame(t, clientA, proxyInsecure)
+}
+
+func TestLongRequestsPreserveOtherClientsHeaderTimeout(t *testing.T) {
+	initDefaultHTTPClientFixture(t)
+	previous := common.RelayResponseHeaderTimeout
+	t.Cleanup(func() { common.RelayResponseHeaderTimeout = previous })
+	common.RelayResponseHeaderTimeout = 240
+	for _, proxy := range []string{"", "http://proxy.example:8080"} {
+		settings := dto.ChannelSettings{HTTPProtocol: dto.HTTPProtocolHTTP1}
+		normal, err := GetHttpClientWithProxySettings(proxy, settings)
+		require.NoError(t, err)
+		long, err := GetHttpClientWithMinHeaderTimeout(proxy, settings, 30*time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, 4*time.Minute, normal.Transport.(*http.Transport).ResponseHeaderTimeout)
+		assert.Equal(t, 30*time.Minute, long.Transport.(*http.Transport).ResponseHeaderTimeout)
+		same, err := GetHttpClientWithMinHeaderTimeout(proxy, settings, time.Minute)
+		require.NoError(t, err)
+		assert.Same(t, normal, same)
+	}
+	common.RelayResponseHeaderTimeout = 0
+	unlimited, err := GetHttpClientWithMinHeaderTimeout("http://other.example:8080", dto.ChannelSettings{}, 30*time.Minute)
+	require.NoError(t, err)
+	assert.Zero(t, unlimited.Transport.(*http.Transport).ResponseHeaderTimeout)
 }
 
 func TestChannelTLSInsecureSkipVerifyAcceptsUntrustedUpstream(t *testing.T) {
