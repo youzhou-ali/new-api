@@ -390,7 +390,16 @@ func GetHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
 // channel transport settings. Default auto + 1 shard shares the same client pool as
 // GetHttpClientWithProxy / GetHttpClient for the empty-proxy case.
 func GetHttpClientWithProxySettings(rawProxyURL string, settings dto.ChannelSettings) (*http.Client, error) {
+	return GetHttpClientWithMinHeaderTimeout(rawProxyURL, settings, 0)
+}
+
+// GetHttpClientWithMinHeaderTimeout isolates long synchronous requests from the
+// normal connection pool without changing proxy, TLS or HTTP/2 settings.
+func GetHttpClientWithMinHeaderTimeout(rawProxyURL string, settings dto.ChannelSettings, minimum time.Duration) (*http.Client, error) {
 	policy := NormalizeHTTPTransportPolicy(settings)
+	if seconds := common.RelayResponseHeaderTimeout; seconds > 0 && seconds <= maxTimeoutSeconds && time.Duration(seconds)*time.Second < minimum {
+		policy.minHeaderTimeout = minimum
+	}
 	trimmedProxyURL := strings.TrimSpace(rawProxyURL)
 
 	if trimmedProxyURL == "" {

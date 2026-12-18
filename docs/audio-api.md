@@ -7,6 +7,7 @@
 | 用途 | 模型 ID | 方法和路径 | 响应 |
 | --- | --- | --- | --- |
 | 语音、音效与配乐生成 | `seed-audio-1.0` | `POST /doubao/api/v3/tts/create` | JSON，含下载 URL 和生成时长 |
+| 文生音频、多模态参考、音频分轨、视频翻配 | `doubao-seed-audio-1-5-261128` | `POST /doubao/api/v3/contents/generations` | 同步 JSON，含音轨、用量及可选的视频和字幕 |
 | 查询朗读音色 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/speakers` | JSON，含筛选后的总数和当前页音色 |
 | 文本转语音 | `seed-tts-2.0`、`doubao-seed-tts-3.0` | `POST /doubao/api/v3/tts/unidirectional` | JSON，含按顺序排列的音频分片和可选字幕 |
 | 提交录音转写 | `volc.seedasr.auc` | `POST /doubao/api/v3/auc/bigmodel/submit` | JSON，含 PackAPI 任务 ID |
@@ -20,7 +21,88 @@
 PACKAPI_BASE_URL=https://relay.cubework.me:8443
 ```
 
-## 用提示词和参考素材生成音频
+## Seed Audio 1.5
+
+同一接口支持[四类任务](https://docs.volcengine.com/docs/ark/seed-audio-1-5?lang=zh)。在顶层传 `model` 和非空 `content` 数组。请求体按[方舟原生格式](https://docs.volcengine.com/docs/ark/generate-audio-api?lang=zh)透传，新增字段、嵌套对象、数组、`null`、`false` 和 `0` 都会保留。配置了渠道模型映射时只替换 `model`。素材组合和参数取值由方舟校验。
+
+| 任务 | 请求内容 | 默认价（元/分钟） |
+| --- | --- | --- |
+| 文生音频 | `content` 只放 `type: "text"` 的提示词 | 1 |
+| 多模态参考生音频 | 提示词加参考素材。音频用 `reference_audio`，图片用 `reference_image`，视频用 `reference_video`，视频也可搭配参考音频 | 含视频 6，其余 1 |
+| 音频分轨 | 提示词描述要提取的声音，音频的 `role` 用 `separate_audio` | 每轨 0.35 |
+| 视频翻配 | 视频的 `role` 用 `dubbing_video`，在顶层用 `dubbing_config.target_language` 指定目标语种，省略文本 | 4 |
+
+### 文生音频
+
+在服务端设置 `PACKAPI_API_KEY`，然后运行下例。其余任务只需替换请求体，使用同一地址和认证方式。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${PACKAPI_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"doubao-seed-audio-1-5-261128","content":[{"type":"text","text":"生成 5 秒海边环境声，远处有海鸥鸣叫。"}]}' \
+  https://relay.cubework.me:8443/doubao/api/v3/contents/generations > generated.json
+jq -er '.content.audios[].url' generated.json
+```
+
+### 多模态参考生音频
+
+用已获授权的参考音频指定音色时，将 `AUDIO_URL` 设为方舟可下载的链接。
+
+```bash
+jq -n --arg url "$AUDIO_URL" '{
+  model: "doubao-seed-audio-1-5-261128",
+  content: [
+    {type: "text", text: "用 @音频1 的音色说：欢迎来到海边。"},
+    {type: "audio_url", role: "reference_audio", audio_url: {url: $url}}
+  ]
+}' | curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${PACKAPI_API_KEY}" \
+  -H 'Content-Type: application/json' --data-binary @- \
+  "${PACKAPI_BASE_URL}/doubao/api/v3/contents/generations" > generated.json
+jq -er '.content.audios[].url' generated.json
+```
+
+使用参考图时，素材项可写成 `{"type":"image_url","role":"reference_image","image_url":{"url":"https://media.example.com/scene.jpg"}}`。为视频生成配音或音效时，将素材项换成 `{"type":"video_url","role":"reference_video","video_url":{"url":"https://media.example.com/scene.mp4"}}`，可再附参考音频。要获取合成视频，在顶层传 `"include":["video_url"]`。
+
+### 音频分轨
+
+将示例中的素材链接替换为实际地址。每条输出音轨可按 `type` 和 `description` 区分。
+
+```json
+{
+  "model": "doubao-seed-audio-1-5-261128",
+  "content": [
+    {"type":"text","text":"把人声单独提取一轨，背景音乐和音效合并为另一轨。"},
+    {"type":"audio_url","role":"separate_audio","audio_url":{"url":"https://media.example.com/mix.wav"}}
+  ]
+}
+```
+
+### 视频翻配
+
+翻配视频时可同时请求成片和双语字幕。下例将带中文对白的视频翻配成英语。
+
+```json
+{
+  "model": "doubao-seed-audio-1-5-261128",
+  "content": [{"type":"video_url","role":"dubbing_video","video_url":{"url":"https://media.example.com/source.mp4"}}],
+  "dubbing_config": {"target_language":"en"},
+  "include": ["video_url","subtitles.srt","subtitles_source.srt"]
+}
+```
+
+### 结果与计费
+
+读取 `content.audios[]` 中的全部音轨。按需读取 `content.video_url`、`content.subtitles`、`content.subtitles_source`。结果只随本次响应返回，下载链接有效期 24 小时。下载时不要携带中转站 Key。公网请求体上限 64 MiB，大素材建议传 URL。翻配耗时较长，客户端应预留至少 30 分钟。断线后先查账再重试。
+
+中转站按 360 秒预留，分轨按最多 6 轨共 2,160 秒预留。成功后按 `usage.duration_ms` 和[对应单价](https://console.volcengine.com/ark/region%3Acn-beijing/model/detail?name=doubao-seed-audio-1-5)结算，默认按 7.30 元兑 1 美元折算。分轨的计费毫秒数已包含各轨总时长。后处理时长 `final_duration_ms` 和请求中的自定义用量字段不参与结算。
+
+### 渠道配置
+
+在后台为 1.5 单独创建任务插件渠道（类型 61），插件选 `seed-audio`，模型填 `doubao-seed-audio-1-5-261128`，基础地址填 `https://ark.cn-beijing.volces.com`，使用已开通该模型的方舟 API Key。保留 1.0 的 OpenSpeech 渠道。部署脚本只传镜像，公网入口还需同步 [Nginx 模板](../ops/cube-relay/nginx.conf.template) 中此路径的读取超时。
+
+## Seed Audio 1.0
 
 `text_prompt` 最多 3,000 字符。请求体原样传给豆包，`audio_config` 支持配置格式、采样率、语速、音量、音高和字幕，也可传 `references`、`watermark` 等字段。响应中的 `original_duration` 是计费秒数，`duration` 是后处理后的时长。`url` 是有效期两小时的签名链接，收到后应下载并保存到 Cube 文件存储。下载该链接时无需发送 PackAPI Key。 [豆包音频生成参数](https://docs.volcengine.com/docs/doubao-voice/audio-generation-http?lang=zh)
 

@@ -19,9 +19,11 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -312,6 +314,131 @@ func TestRelayFallbackHeadersAndRecovery(t *testing.T) {
 			if tc.path == "/late" {
 				assert.Equal(t, "partial", w.Body.String())
 			}
+		})
+	}
+}
+
+func TestSeedAudio15NativeRelay(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}, &model.Log{}))
+	service.InitHttpClient()
+	const name = "doubao-seed-audio-1-5-261128"
+	const path = "/doubao/api/v3/contents/generations"
+	plugin, ok := jsplugin.DefaultRegistry.Get("seed-audio")
+	require.True(t, ok)
+	engine, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{plugin}, productionPluginRouteHandlers)
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+	user := model.User{Username: "ark-audio", Group: "default", Status: common.UserStatusEnabled, Quota: 30_000_000}
+	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "audioclient", UnlimitedQuota: true, ExpiredTime: -1}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	var calls atomic.Int32
+	type exchange struct{ request, response string }
+	var current atomic.Pointer[exchange]
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/v3/contents/generations", r.URL.Path)
+		assert.Equal(t, "Bearer ark-channel", r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("X-Api-Key"))
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		test := current.Load()
+		assert.JSONEq(t, test.request, string(data))
+		if test.response == "" {
+			panic(http.ErrAbortHandler) // Disconnect after accepting the body.
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, test.response)
+	}))
+	t.Cleanup(upstream.Close)
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "ark-audio", Key: "ark-channel",
+		BaseURL: &upstream.URL, Group: "default", Models: name}
+	ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "seed-audio"})
+	require.NoError(t, ch.Insert())
+	request := func(key, body, response string) *httptest.ResponseRecorder {
+		current.Store(&exchange{body, response})
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer sk-"+key)
+		}
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		return out
+	}
+	plain := fmt.Sprintf(`{"model":%q,"content":[{"type":"text","text":"wind"}]}`, name)
+	require.Equal(t, http.StatusUnauthorized, request("", plain, "").Code)
+	require.Equal(t, http.StatusBadRequest, request(token.Key, `{"model":"seed-audio-1.0","text_prompt":"wind"}`, "").Code)
+	require.Equal(t, http.StatusBadRequest, request(token.Key, fmt.Sprintf(`{"model":%q,"content":[]}`, name), "").Code)
+	assert.Zero(t, calls.Load())
+
+	const text = `{"type":"text","text":"@音频1 海边","future_text":false}`
+	const voice = `{"type":"audio_url","role":"reference_audio","audio_url":{"url":"data:audio/wav;base64,YWJj"}}`
+	const video = `{"type":"video_url","role":"reference_video","video_url":{"url":"https://media.example/v.mp4?a=1&b=2"}}`
+	const audio = `"audios":[{"url":"https://media.example/out.wav"}]`
+	for _, tc := range []struct {
+		name, content, options, result string
+		ms                             int
+		rate                           float64
+	}{
+		{"text", text, "", audio, 7501, 1},
+		{"voice", voice + "," + text, `,"audio_config":{"pitch_rate":0,"new_option":true}`, audio, 3400, 1},
+		{"image", text + `,{"type":"image_url","role":"reference_image","image_url":{"url":"https://media.example/a.jpg"}}`, "", audio, 5000, 1},
+		{"video", voice + "," + text + "," + video, `,"include":["video_url"]`, audio + `,"video_url":"https://media.example/v.mp4"`, 64000, 6},
+		{"dub", `{"type":"video_url","role":"dubbing_video","video_url":{"url":"https://media.example/v.mp4"}}`,
+			`,"dubbing_config":{"target_language":"en","custom_subtitle":{"url":"https://media.example/source.srt","format":"srt"}},"include":["subtitles.srt","subtitles_source.srt","video_url"]`,
+			audio + `,"video_url":"https://media.example/dub.mp4","subtitles":[{"url":"https://media.example/en.srt"}],"subtitles_source":[{"url":"https://media.example/zh.srt"}]`, 360000, 4},
+		{"separate", text + `,{"type":"audio_url","role":"separate_audio","audio_url":{"url":"https://media.example/source.wav"}}`, "",
+			`"audios":[{"type":"speaker","url":"https://media.example/1.wav"},{"type":"composite","url":"https://media.example/2.wav","description":"风和海浪"}]`, 720000, 0.35},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestBody := fmt.Sprintf(`{"model":%q,"content":[%s]%s,"future":{"keep":[0,false,null,{"a":"b"}]},"metadata":{"caller":"me"},"mode":"separate_audio","seconds":0}`, name, tc.content, tc.options)
+			responseBody := fmt.Sprintf(`{"id":"ark-job","model":%q,"created":1796800000,"content":{%s},"usage":{"duration_ms":%d,"final_duration_ms":500},"new_field":false}`, name, tc.result, tc.ms)
+			before := calls.Load()
+			out := request(token.Key, requestBody, responseBody)
+			require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+			assert.JSONEq(t, responseBody, out.Body.String())
+			assert.Equal(t, before+1, calls.Load())
+			var task model.Task
+			require.NoError(t, model.DB.Last(&task).Error)
+			assert.Equal(t, model.TaskStatusSuccess, string(task.Status))
+			assert.Empty(t, task.Data)
+			assert.Equal(t, common.QuotaRound(float64(tc.ms)/60000*tc.rate/7.3*common.QuotaPerUnit), task.Quota)
+			reserveSeconds := 360.0
+			if tc.name == "separate" {
+				reserveSeconds *= 6
+			}
+			estimate := task.PrivateData.BillingContext.TieredSnapshot.EstimatedQuotaBeforeGroup
+			assert.InDelta(t, reserveSeconds/60*tc.rate/7.3*common.QuotaPerUnit, estimate, 1e-6)
+		})
+	}
+
+	previousRetries := common.RetryTimes
+	common.RetryTimes = 2
+	t.Cleanup(func() { common.RetryTimes = previousRetries })
+	var paid model.User
+	require.NoError(t, model.DB.First(&paid, user.Id).Error)
+	for _, tc := range []struct{ name, response string }{
+		{"disconnect", ""},
+		{"no tracks", `{"content":{"audios":[]},"usage":{"duration_ms":1000}}`},
+		{"missing usage", `{"content":{` + audio + `}}`},
+		{"invalid duration", `{"content":{` + audio + `},"usage":{"duration_ms":360001}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls.Load()
+			out := request(token.Key, plain, tc.response)
+			assert.GreaterOrEqual(t, out.Code, http.StatusInternalServerError)
+			assert.NotContains(t, out.Body.String(), "ark-channel")
+			assert.Equal(t, before+1, calls.Load(), "avoid duplicate generation on ambiguous failures")
+			// Refunds also enqueue a cache update after the wallet balance changes.
+			require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, time.Second, time.Millisecond)
+			var updated model.User
+			require.NoError(t, model.DB.First(&updated, user.Id).Error)
+			assert.Equal(t, paid.Quota, updated.Quota, "refund the full reservation")
 		})
 	}
 }

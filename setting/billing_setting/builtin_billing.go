@@ -16,6 +16,13 @@ var builtinBillingExpr = map[string]string{
 	// Seed TTS 3.0 tasks cost CNY 1.50 per 10,000 billable characters.
 	// kilochars is in thousands. Convert to USD at CNY 7.30 per USD.
 	"doubao-seed-tts-3.0": `tier("standard", u("kilochars") * 0.15 / 7.3)`,
+	// https://console.volcengine.com/ark/region%3Acn-beijing/model/detail?name=doubao-seed-audio-1-5
+	// CNY 6, 4, 0.35 and 1 per minute, respectively. The task pricing editor
+	// expects literal USD/second rates (CNY/minute divided by 60 and 7.30).
+	constant.SeedAudio15Model: `u("mode") == "reference_video" ? tier("reference_video", u("seconds") * 0.0136986301369863) : ` +
+		`u("mode") == "dubbing_video" ? tier("dubbing_video", u("seconds") * 0.0091324200913242) : ` +
+		`u("mode") == "separate_audio" ? tier("separate_audio", u("seconds") * 0.0007990867579908675) : ` +
+		`tier("generate_audio", u("seconds") * 0.00228310502283105)`,
 	// https://developers.openai.com/api/docs/pricing (Standard, 2026-09-09).
 	// The Images API reports image output in output_tokens, normalized to c.
 	"gpt-image-2":            `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,

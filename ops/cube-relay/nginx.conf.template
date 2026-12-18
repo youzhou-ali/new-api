@@ -87,6 +87,12 @@ server {
         proxy_pass $relay_upstream;
     }
 
+    # Ark video dubbing finishes within the same HTTP response.
+    location = /doubao/api/v3/contents/generations {
+        proxy_read_timeout 1860s;
+        proxy_pass $relay_upstream;
+    }
+
     location / {
         proxy_pass $relay_upstream;
     }
