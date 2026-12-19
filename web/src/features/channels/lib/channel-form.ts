@@ -25,6 +25,7 @@ import {
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_WEB_FETCH,
   CHANNEL_STATUS,
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
@@ -54,7 +55,10 @@ const SUPPORTED_PROXY_PROTOCOLS = new Set([
   'socks5h:',
 ])
 
-function isOptionalProxyURL(value: string | undefined): boolean {
+function isOptionalProxyURL(
+  value: string | undefined,
+  webFetch: boolean
+): boolean {
   const trimmedValue = value?.trim() || ''
   if (!trimmedValue) return true
 
@@ -70,7 +74,9 @@ function isOptionalProxyURL(value: string | undefined): boolean {
   try {
     const parsedURL = new URL(trimmedValue)
     return (
-      SUPPORTED_PROXY_PROTOCOLS.has(parsedURL.protocol) &&
+      (webFetch
+        ? parsedURL.protocol === 'https:'
+        : SUPPORTED_PROXY_PROTOCOLS.has(parsedURL.protocol)) &&
       Boolean(parsedURL.hostname) &&
       parsedURL.port !== '0'
     )
@@ -263,10 +269,7 @@ export const channelFormSchema = z
     // Channel extra settings (stored in setting JSON, not sent directly)
     force_format: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
-    proxy: z
-      .string()
-      .optional()
-      .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
+    proxy: z.string().optional(),
     http_protocol: z.enum(['auto', 'http1']).optional(),
     http2_connection_shards: z.number().int().optional(),
     tls_insecure_skip_verify: z.boolean().optional(),
@@ -297,6 +300,16 @@ export const channelFormSchema = z
     upstream_model_update_ignored_models: z.string().optional(),
   })
   .superRefine((data, ctx) => {
+    const webFetch = data.type === CHANNEL_TYPE_WEB_FETCH
+    if (!isOptionalProxyURL(data.proxy, webFetch)) {
+      addRequiredIssue(
+        ctx,
+        'proxy',
+        webFetch
+          ? 'Enter a valid HTTPS proxy URL for Web Fetch'
+          : ERROR_MESSAGES.INVALID_PROXY
+      )
+    }
     if (
       [
         3,

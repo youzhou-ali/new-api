@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -37,14 +36,14 @@ func PerformWebFetch(c *gin.Context, info *relaycommon.RelayInfo) (*dto.WebFetch
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgWebFetchInvalidChannel)), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	if err := helper.ModelMappedHelper(c, info, nil); err != nil || info.UpstreamModelName != info.OriginModelName ||
-		len(info.ParamOverride) != 0 || info.ChannelSetting.PassThroughBodyEnabled || strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
+		len(info.ParamOverride) != 0 || info.ChannelSetting.PassThroughBodyEnabled {
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgWebFetchChannelOverrides)), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(c.Request.Context(), service.WebFetchTimeout)
 	defer cancel()
-	result, fetchErr := service.WebFetch(ctx, request.URL)
+	result, fetchErr := service.WebFetchWithProxy(ctx, request.URL, info.ChannelSetting.Proxy)
 	ms := time.Since(started).Milliseconds()
 	if fetchErr != nil {
 		logger.LogWarn(c, common.LogText("web fetch failed: code=%s host=%s path=%s ms=%d detail=%s",

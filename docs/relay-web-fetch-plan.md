@@ -1,6 +1,6 @@
 # 中转站网页抓取方案（new-api `POST /v1/fetch`）
 
-日期：2026-11-10。状态：new-api 已在 `feat/web-fetch` 实施，待发布。
+日期：2026-11-10。更新：2026-12-19。状态：Web Fetch 已上线，渠道 HTTPS 代理和 Cube 自动复核待发布。
 
 需求来源：《中转站网页抓取需求》（2026-11-08 草稿，<https://claude.ai/artifact/MAvuL95rBnYA672GVwsamy>）。本文是实现依据，与草稿不一致的地方以本文为准，差异见第 12 节。
 
@@ -31,7 +31,7 @@
 | 价格用内置表达式 `tier("request", fixed(0))` | 模型固定价 0 走不到 `FixedPriceBilling`，`hasBillableUsage`（`service/text_quota.go:76`）判 false，每次调用写一条 ERROR 日志，消费日志里还会出现“上游未返回用量”。`.agents/rules/billing.md` 也要求新内置价格写成表达式 |
 | URL 内容校验放在抓取循环里 | 请求校验层的错误码写死为 `invalid_request`（`controller/relay.go:131`），放在那里得不到 `invalid_url`。首跳和重定向也因此共用一套校验 |
 | `/fetch` 注册在 `ModelRequestRateLimit` 之前 | 代抓不应占用用户的模型调用限流，它有自己的按 Key 限流 |
-| 拒绝给 WebFetch 渠道配 Proxy | 走代理时连接由代理发起，拨号校验失效 |
+| WebFetch 渠道可单独设置 HTTPS 代理 | 经代理解析目标域名，校验后只对公网 IP 建立隧道，避免代理再次解析目标域名 |
 | 错误信息只用固定文案 | Go 的 `*url.Error` 文本带完整 URL 和查询串，需求要求不记查询串 |
 | 命名统一用 `WebFetch` | 仓库已有 `RelayModeToolsFetch`、`DeepSeekFetchModel`（DeepSeek 的上游接口），泛称 `Fetch` 容易混淆 |
 
@@ -120,7 +120,7 @@ type WebFetchResponse struct {
 | `model` 不对（在 `Distribute` 拦截，文案由 `MsgDistributorInvalidRequest` 包一层，同 `/v1/search`） | 400 | 空 | `web_fetch.invalid_model` | model 必须为 web-fetch | model must be web-fetch |
 | `url` 为空 | 400 | `invalid_request` | `web_fetch.url_required` | url 不能为空 | url is required |
 | 渠道类型不匹配 | 400 | `invalid_request` | `web_fetch.invalid_channel` | 抓取模型与所选渠道不匹配 | The web fetch model does not match the selected channel |
-| 渠道有映射、覆盖或代理 | 400 | `invalid_request` | `web_fetch.channel_overrides` | 抓取渠道不能映射模型、覆盖参数或配置代理 | Web fetch channels cannot map models, override parameters or use a proxy |
+| 渠道有映射、覆盖或请求体透传 | 400 | `invalid_request` | `web_fetch.channel_overrides` | 抓取渠道不能映射模型、覆盖参数或透传请求体 | Web fetch channels cannot map models, override parameters or pass through request bodies |
 | 价格被改成非按次 | 400 | `model_price_error` | `web_fetch.fixed_price_required` | web-fetch 需要按请求固定价格 | web-fetch requires a fixed per-request price |
 | 单 Key 超限 | 429 | `rate_limit_exceeded` | `web_fetch.rate_limited` | 抓取请求过于频繁，请稍后重试 | Too many web fetch requests, please retry later |
 | 全局并发已满 | 429 | `rate_limit_exceeded` | `web_fetch.busy` | 抓取服务繁忙，请稍后重试 | Web fetch is busy, please retry later |
@@ -136,7 +136,7 @@ Key 无效、无模型权限、额度不足沿用现有行为。zh-TW 按 zh-CN 
 3. 不用 cookie jar。
 4. 手动跟随 301、302、303、307、308（带 `Location` 时），最多 5 次。`http.Client` 自动跟随会添加 `Referer`，违反规则 2。其他 3xx 和没有 `Location` 的 3xx 按目标响应原样返回。
 5. 每一跳重新校验 URL：协议只能是 http、https，不能带用户信息，不能是 opaque，必须有主机名，长度不超过 4000，端口只能为空、80 或 443。
-6. 不读代理环境变量，不读 `TLSInsecureSkipVerify`，不读 `fetch_setting`，不应用渠道的请求头覆盖。
+6. 只读取管理员设置的 `setting.proxy`，留空时直连。忽略环境代理、`TLSInsecureSkipVerify`、`fetch_setting` 和渠道请求头覆盖。
 7. 整次抓取受 30 秒 context 约束，超时在 `PerformWebFetch` 里设置，便于测试传入更短的 context。
 8. 响应解压后仍带非 `identity` 的 `Content-Encoding` 且正文非空时，返回 `unsupported_encoding`。
 
@@ -170,7 +170,7 @@ type WebFetchError struct {
 	StatusCode int
 	MessageKey string
 	Host, Path string // 最后一次尝试的目标；URL 不合法时为空
-	Detail     string // 只写服务端日志，取 url.Error.Err，不含 URL
+	Detail     string // 只写服务端日志，记录错误类型或固定阶段名，不含 URL
 }
 
 func newWebFetcher(allowIP func(net.IP) bool, allowPort func(string) bool) *webFetcher {
@@ -202,14 +202,21 @@ func newWebFetcher(allowIP func(net.IP) bool, allowPort func(string) bool) *webF
 //   其余（含 TLS、重置、调用方断开）                → connect_failed
 ```
 
-生产实例用 `newWebFetcher((&common.SSRFProtection{}).IsIPAccessAllowed, 只放行空、"80"、"443")`，保存在包级变量 `defaultWebFetcher`，对外函数 `WebFetch(ctx, rawURL)`。
+生产实例保存在 `defaultWebFetcher`。`WebFetch(ctx, rawURL)` 直连，渠道请求通过 `WebFetchWithProxy(ctx, rawURL, rawProxy)` 选择出口。
+
+配置 HTTPS 代理时，`service/web_fetch_proxy.go` 为每次抓取独立建立连接，失败时不回退直连。
+
+1. 代理端点也必须连接公网 IP 并通过 TLS 证书验证。解析服务和目标网站共用 HTTP/1.1 CONNECT 实现，即使代理还支持 HTTP/2 也只协商 HTTP/1.1。代理认证信息仅随 CONNECT 发送。
+2. 每一跳经代理向 `cloudflare-dns.com:443` 并发查询 A、AAAA。只提交域名，不发送目标路径、查询串或渠道凭据。任一查询失败即停止，两组结果合并后必须至少有一个地址且全部通过公网校验。IP 字面量直接校验。
+3. 只向校验过的数字 IP 发 CONNECT，端口限 80 和 443。保留目标 Host、SNI 和证书校验。单次建隧道限时 10 秒，计入抓取总时限。目标 CONNECT 失败可尝试下一个已校验的 IP，代理认证或 TLS 失败直接结束。
+4. 对外沿用原有错误码。服务端可用 `proxy_dial`、`proxy_tls`、`proxy_auth`、`proxy_connect`、`doh_failed` 和 `target_tls` 区分故障，不记录代理 URL、原始错误或代理响应内容。
 
 测试接缝只加一个导出函数，放宽回环地址和端口，其他地址仍走固定策略：
 
 ```go
 // AllowWebFetchLoopbackForTest lets tests reach httptest servers: loopback
 // addresses and any port. Every other address still follows the fixed policy.
-func AllowWebFetchLoopbackForTest() (restore func())
+func AllowWebFetchLoopbackForTest(trusted ...*x509.Certificate) (restore func())
 ```
 
 `common/ssrf_protection.go` 的 `privateIPv6Nets` 补上 `2002::/16`（6to4）、`::/96`（IPv4 兼容）、`fec0::/10`（已废弃的站点本地）。这是收紧，不影响现有调用。
@@ -234,8 +241,8 @@ func WebFetchHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIEr
 
 1. `info.InitChannelMeta(c)`。
 2. 校验 `request.Model == info.OriginModelName` 且 `info.ChannelType == constant.ChannelTypeWebFetch`，否则返回 `web_fetch.invalid_channel`。
-3. 调 `helper.ModelMappedHelper(c, info, nil)`，有映射、`ParamOverride`、`PassThroughBodyEnabled` 或 `Proxy` 时返回 `web_fetch.channel_overrides`。这两类错误带 `ErrOptionWithSkipRetry`。
-4. `context.WithTimeout(c.Request.Context(), service.WebFetchTimeout)` 后调 `service.WebFetch`。
+3. 调 `helper.ModelMappedHelper(c, info, nil)`，有映射、`ParamOverride` 或 `PassThroughBodyEnabled` 时返回 `web_fetch.channel_overrides`。这两类错误带 `ErrOptionWithSkipRetry`。
+4. `context.WithTimeout(c.Request.Context(), service.WebFetchTimeout)` 后调 `service.WebFetchWithProxy`，代理只取 `info.ChannelSetting.Proxy`。
 5. 失败时写一行应用日志：`logger.LogWarn(c, common.LogText("web fetch failed: code=%s host=%s path=%s ms=%d detail=%s", ...))`，然后返回 `types.NewErrorWithStatusCode(errors.New(i18n.T(c, e.MessageKey)), e.Code, e.StatusCode, types.ErrOptionWithSkipRetry())`。
 6. 成功时调 `info.SetFirstResponseTime()`，设置 `info.WebFetchLog`（第 8 节），返回 `dto.WebFetchResponse`。
 
@@ -301,7 +308,7 @@ func ToolChannelModels(channelType int) []string {
 ```
 
 - 不要扩展 `IsSearchChannel`，否则 `web-fetch` 可能进入 `PerformSearch`。
-- `model/channel_constraint.go` 的 `ValidateSearchConfiguration` 保留原名（现有测试引用它；创建、更新和按标签编辑渠道都经过它，因此自动覆盖 WebFetch）：入口条件改为 `IsToolChannel`；模型归属判断改为 `slices.Contains(constant.ToolChannelModels(ch.Type), name)`；末尾对 WebFetch 增加 `strings.TrimSpace(ch.GetSetting().Proxy) != ""` 时返回 `common.NewMessage("Web fetch channels do not support a proxy")`。在函数上加一行注释，说明它也校验 WebFetch。`ValidateSearchUpdate` 的入口条件同样改为 `IsToolChannel`。其余错误文案沿用。
+- `model/channel_constraint.go` 的 `ValidateSearchConfiguration` 和 `ValidateSearchUpdate` 校验工具渠道的模型归属和配置。WebFetch 通过 `common.ParseWebFetchProxyURL` 只接受留空或合法 HTTPS 代理地址。
 - `channelMatchesFilter`：在 `/v1/search` 分支后加 `/v1/fetch` 分支，要求 `modelName == constant.WebFetchModel && ch.Type == constant.ChannelTypeWebFetch && ch.ValidateSearchConfiguration() == nil`；下面的隔离判断改为 `constant.IsToolChannel(ch.Type)`。
 - Key：`validateChannel` 要求非空（`controller/channel.go:613`），后台填任意占位符，代码不读取。Base URL 留空。
 - 后台渠道测试抓取 `https://example.com`，收到任何响应都算通过。
@@ -352,9 +359,10 @@ func ToolChannelModels(channelType int) []string {
 | `channels/lib/channel-type-config.ts` | `supportedModels: ['web-fetch']`，其余同搜索渠道 |
 | `channels/lib/channel-utils.ts` | `TYPE_TO_ICON` 加 68，取现有可用图标名（徽标因在 `SEARCH_CHANNEL_TYPES` 内，显示放大镜，不用改）；`TYPE_TO_KEY_PROMPT` 加 68，文案 `Enter any placeholder; this channel has no upstream key` |
 | `channels/components/dialogs/channel-test-dialog.tsx` | 端点选项加 `{ value: 'web-fetch', label: 'Web Fetch (/v1/fetch)' }`；加入 `STREAM_INCOMPATIBLE_ENDPOINTS` |
+| `channels/components/drawers/channel-mutate-drawer.tsx`、`channels/lib/channel-form.ts` | 在渠道额外设置中显示密码输入框，只接受留空或 HTTPS 代理。重复选择当前供应商保留原值，切换到其他供应商清空 Web Fetch 的代理 |
 | `pricing/constants.ts` | `ENDPOINT_TYPES.WEB_FETCH = 'web-fetch'`，标签 `t('Web Fetch')` |
 | `pricing/components/model-details-api.tsx` | `buildSample` 加 `web-fetch` 分支，否则会落到聊天示例；示例参照 `buildSearchSample`，请求体为 `model`、`url` |
-| `src/i18n/static-keys.ts`、七个 locale 文件 | 新文案，含后端的 `Web fetch channels do not support a proxy`；用 `bun run i18n:sync` |
+| `src/i18n/static-keys.ts`、七个 locale 文件 | 网页抓取代理的使用说明和校验提示 |
 
 扩展现有的 `channels/components/__tests__/provider-selection.test.tsx` 和 `channels/components/__tests__/channel-configuration.test.tsx`：能选到 Web Fetch，模型固定为 `web-fetch`，没有模型映射区块。
 
@@ -402,7 +410,7 @@ func ToolChannelModels(channelType int) []string {
 - 关闭的服务得 `connect_failed`，`Content-Encoding: br` 得 `unsupported_encoding`，204 的 `body` 序列化为空字符串。
 - 目标站失败时不重试、不停用渠道：配两个开启 AutoBan 的 WebFetch 渠道，handler 计数后 Hijack 断开连接，得 `connect_failed`，目标只收到一次请求，两个渠道状态都不变。
 - 字段白名单和 `model` 校验。
-- 渠道约束：`/v1/fetch` 只选 68 类型；68 类型不服务 `/v1/chat/completions` 和 `/v1/search`；`ValidateSearchConfiguration` 拒绝其他模型、映射、覆盖和 Proxy。
+- 渠道约束：`/v1/fetch` 只选 68 类型；68 类型不服务 `/v1/chat/completions` 和 `/v1/search`；`ValidateSearchConfiguration` 拒绝其他模型、映射、覆盖、请求体透传和不合法的代理地址。
 
 验证命令：
 
@@ -418,18 +426,25 @@ go test ./controller ./service ./relay/... ./middleware ./model ./common ./setti
 
 ### 13.2 发布
 
-按 `ops/deploy/RUNBOOK.md` 发布镜像。**发布前必须确认**源站入站只放行 Cloudflare 网段：`packapi.top` 在 Cloudflare 后面，而 `/v1/fetch` 从源站直连外网，持 Key 的人抓取自己的服务器就能看到源站 IP，草稿还要求对外提供出网 IP。如果源站可以被直接访问，先收紧安全组，或者改用独立 EIP 出网。
+按 `ops/deploy/RUNBOOK.md` 发布镜像。**发布前必须确认**源站入站只放行 Cloudflare 网段。`packapi.top` 在 Cloudflare 后面，`/v1/fetch` 未设置代理时从源站直连外网，持 Key 的人抓取自己的服务器就能看到源站 IP。如果源站可以被直接访问，先收紧安全组，或者改用独立 EIP 出网。
 
-发布后在后台新建渠道：类型 Web Fetch，模型 `web-fetch`，Key 填占位符，分组包含 Cube Owner Key 所用分组，**关闭自动禁用**（否则定时测试偶发失败会停掉整个功能）。运行一次渠道测试。
+发布后在后台新建或编辑 Web Fetch 渠道，模型 `web-fetch`，Key 填占位符，分组包含 Cube Owner Key 所用分组，**关闭自动禁用**（否则定时测试偶发失败会停掉整个功能）。在「其他设置 → 渠道额外设置 → 代理地址」填写完整的 HTTPS 代理地址，留空恢复直连。已保存的账号密码回显为星号。服务端解析 URL 后识别掩码，仅允许原渠道同主机同端口沿用原凭据。更换地址或凭据时须替换完整 URL。保存后运行渠道测试，测试和 `/v1/fetch` 使用同一出口。
 
-线上验收：抓取 `https://github.com/mindshake-ai/cube` 得到完整 HTML；抓取 `http://169.254.169.254/latest/meta-data/` 得到 `blocked_address`；带 `X-Usage-Ref` 的调用在日志里可查且额度不变。把主机的出网 IP 记录给 Cube 侧，用于排查目标网站拦截。
+2026-12-19 验证记录
 
-## 14 Cube 对接（不在本次范围）
+- 从中转站网络独立验证 HTTPS 代理出口。TLS 1.3 和 HTTP/1.1 协商成功，允许连接 Cloudflare DoH 和公网 IP 的 80、443 端口。Coinbase 和 OKX 返回行情 JSON。Google Finance 重定向后返回验证页，HTTP 200 不能证明拿到了行情。该验证未修改线上渠道，发布后仍须经 `/v1/fetch` 验收。
+- 本地联调使用临时 HTTPS 代理和测试渠道，模拟 Worker 同时解析出公网与非公网 IP。Cube 通过 `/v1/fetch` 读到了 Coinbase、OKX 的价格。云元数据 IP 和 localhost 在 Worker 本地被拒绝，四次调用中只有两次到达中转站。
 
-new-api 发布后再做，改 `cube/extensions/web/tools/_client.py`：
+本次检查参考 [OWASP SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和[凭据管理](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)，覆盖地址校验、重定向、代理凭据回显及失败日志，未做完整的 [ASVS 5.0.0](https://asvs.owasp.org/) 审计。
 
-- 仅在解析失败、连接失败、TLS 失败或超时时调用 `/v1/fetch`；目标已返回状态码或地址是内网时不调用。
-- 用空间 Owner 的 Key，带与 `/v1/search` 相同的 `X-Usage-Tag`、`X-Usage-Ref`。
+线上验收时，抓取 `https://github.com/mindshake-ai/cube` 应得到完整 HTML，抓取 `http://169.254.169.254/latest/meta-data/` 应得到 `blocked_address`。带 `X-Usage-Ref` 的调用在日志里可查且额度不变。记录实际出口 IP，方便排查目标网站拦截。
+
+## 14 Cube 对接
+
+new-api 发布并配置、验证出口后，再更新 Cube SDK 和 Worker。
+
+- Worker 优先本地直连，无需维护站点列表。普通域名在 80、443 端口解析到任一非公网地址时，本地不建连，只能经内置中转站调用一次 `/v1/fetch` 复核原始 URL。明确的内网 IP、本地主机名和网站错误状态码不触发回退。普通网络故障沿用原有中转选择规则。
+- Cube Worker 通过公网 HTTPS 调用 `/v1/fetch`，无需和中转站共享容器网络。沿用搜索部署的 Key 和 `X-Usage-Tag`、`X-Usage-Ref`。Worker 的公网入口与网页抓取渠道的出站代理各自独立。
 - 给本地连接阶段设约 10 秒的短超时，否则 Agent 最长要等 60 秒以上；请求中转站的超时要大于 30 秒。
 - 拿到 `status` 后按本地逻辑处理（非 2xx 报错）；`body` base64 解码，从 `content_type` 解析媒体类型和编码，之后走现有内容处理。
 

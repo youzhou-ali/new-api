@@ -53,6 +53,7 @@ type WebFetchError struct {
 type webFetcher struct {
 	transport *http.Transport
 	allowPort func(string) bool
+	viaProxy  bool
 }
 
 var webFetchProtection common.SSRFProtection
@@ -88,7 +89,7 @@ func newWebFetcher(allowIP func(net.IP) bool, allowPort func(string) bool, resol
 // Every other address still follows the fixed IP policy. DNS queries fail
 // locally. Tests using this override must not run in parallel with tests of
 // the production policy.
-func AllowWebFetchLoopbackForTest() (restore func()) {
+func AllowWebFetchLoopbackForTest(trusted ...*x509.Certificate) (restore func()) {
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(context.Context, string, string) (net.Conn, error) {
@@ -98,6 +99,13 @@ func AllowWebFetchLoopbackForTest() (restore func()) {
 	fetcher := newWebFetcher(func(ip net.IP) bool {
 		return ip.IsLoopback() || webFetchProtection.IsIPAccessAllowed(ip)
 	}, func(string) bool { return true }, resolver)
+	if len(trusted) > 0 {
+		roots := x509.NewCertPool()
+		for _, cert := range trusted {
+			roots.AddCert(cert)
+		}
+		fetcher.transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	}
 	previous := testWebFetcher.Swap(fetcher)
 	return func() {
 		testWebFetcher.Store(previous)
@@ -106,11 +114,33 @@ func AllowWebFetchLoopbackForTest() (restore func()) {
 }
 
 func WebFetch(ctx context.Context, rawURL string) (*WebFetchResult, *WebFetchError) {
+	return WebFetchWithProxy(ctx, rawURL, "")
+}
+
+// WebFetchWithProxy only accepts the administrator's channel setting. Neither
+// request fields nor environment variables may override the egress route.
+func WebFetchWithProxy(ctx context.Context, rawURL, rawProxy string) (*WebFetchResult, *WebFetchError) {
 	fetcher := testWebFetcher.Load()
 	if fetcher == nil {
 		fetcher = defaultWebFetcher
 	}
-	return fetcher.fetch(ctx, rawURL)
+	proxy, err := common.ParseWebFetchProxyURL(rawProxy)
+	if err != nil {
+		return nil, &WebFetchError{
+			Code: types.ErrorCodeInvalidRequest, StatusCode: http.StatusBadRequest, MessageKey: i18n.MsgWebFetchInvalidChannel,
+		}
+	}
+	if proxy == nil {
+		return fetcher.fetch(ctx, rawURL)
+	}
+	// One transport per fetch, so concurrent channels cannot share credentials
+	// and clearing a proxy takes effect on the very next request.
+	ctx, cancel := context.WithTimeout(ctx, WebFetchTimeout)
+	defer cancel()
+	transport, closeIdle := webFetchProxyTransport(ctx, fetcher.transport, proxy)
+	defer closeIdle()
+	routed := webFetcher{transport: transport, allowPort: fetcher.allowPort, viaProxy: true}
+	return routed.fetch(ctx, rawURL)
 }
 
 func (f *webFetcher) fetch(ctx context.Context, rawURL string) (*WebFetchResult, *WebFetchError) {
@@ -135,7 +165,7 @@ func (f *webFetcher) fetch(ctx context.Context, rawURL string) (*WebFetchResult,
 		// RoundTrip leaves redirects to this loop, so no Referer is added.
 		resp, err := f.transport.RoundTrip(req)
 		if err != nil {
-			return nil, webFetchNetworkError(ctx, err, host, path)
+			return nil, f.networkError(ctx, err, host, path)
 		}
 		switch resp.StatusCode {
 		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
@@ -173,7 +203,7 @@ func (f *webFetcher) fetch(ctx context.Context, rawURL string) (*WebFetchResult,
 		body, err := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 		resp.Body.Close()
 		if err != nil {
-			return nil, webFetchNetworkError(ctx, err, host, path)
+			return nil, f.networkError(ctx, err, host, path)
 		}
 		if unsupportedEncoding && len(body) > 0 {
 			return nil, &WebFetchError{
@@ -194,7 +224,7 @@ func (f *webFetcher) fetch(ctx context.Context, rawURL string) (*WebFetchResult,
 	}
 }
 
-func webFetchNetworkError(ctx context.Context, err error, host, path string) *WebFetchError {
+func (f *webFetcher) networkError(ctx context.Context, err error, host, path string) *WebFetchError {
 	failure := &WebFetchError{Host: host, Path: path}
 	var dnsErr *net.DNSError
 	switch {
@@ -207,8 +237,21 @@ func webFetchNetworkError(ctx context.Context, err error, host, path string) *We
 	default:
 		failure.Code, failure.StatusCode, failure.MessageKey = "connect_failed", http.StatusBadGateway, i18n.MsgWebFetchConnectFailed
 	}
-	// Only log messages from network and certificate errors. Other errors
-	// can contain URL components or data sent by the target.
+	if f.viaProxy {
+		var stage webFetchProxyError
+		var certErr *tls.CertificateVerificationError
+		switch {
+		case errors.As(err, &stage):
+			failure.Detail = stage.Error()
+		case errors.As(err, &dnsErr):
+			failure.Detail = "doh_failed"
+		case errors.As(err, &certErr):
+			failure.Detail = "target_tls"
+		}
+		return failure
+	}
+	// On direct connections only log messages from network and certificate
+	// errors. Other errors can contain URL components or data sent by the target.
 	var (
 		opErr            *net.OpError
 		verificationErr  *tls.CertificateVerificationError

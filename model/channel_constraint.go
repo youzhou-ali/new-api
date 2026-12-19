@@ -188,8 +188,9 @@ func (ch *Channel) ValidateSearchConfiguration() error {
 	if len(overrides) != 0 || settings.PassThroughBodyEnabled {
 		return common.NewMessage("Search channels do not support parameter overrides or body passthrough")
 	}
-	if ch.Type == constant.ChannelTypeWebFetch && strings.TrimSpace(settings.Proxy) != "" {
-		return common.NewMessage("Web fetch channels do not support a proxy")
+	if ch.Type == constant.ChannelTypeWebFetch {
+		_, err := common.ParseWebFetchProxyURL(settings.Proxy)
+		return err
 	}
 	return nil
 }

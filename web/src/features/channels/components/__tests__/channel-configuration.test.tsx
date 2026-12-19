@@ -3083,7 +3083,7 @@ test.each([
   }
 )
 
-test('creating a Web Fetch channel saves the fixed model and a placeholder key', async () => {
+test('creating a Web Fetch channel saves its HTTPS proxy with the fixed model', async () => {
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
@@ -3098,7 +3098,10 @@ test('creating a Web Fetch channel saves the fixed model and a placeholder key',
     'Enter any placeholder; this channel has no upstream key'
   )
   await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
-  expect(screen.queryByLabelText('Proxy Address')).not.toBeInTheDocument()
+  const proxy = screen.getByLabelText('Proxy Address')
+  expect(proxy).toHaveAttribute('type', 'password')
+  const address = 'https://user:pass@proxy.example:9443'
+  fireEvent.change(proxy, { target: { value: address } })
   await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
   await user.type(screen.getByLabelText('API Key *'), 'placeholder')
   await user.click(screen.getByRole('button', { name: 'Create Channel' }))
@@ -3111,11 +3114,43 @@ test('creating a Web Fetch channel saves the fixed model and a placeholder key',
           models: 'web-fetch',
           key: 'placeholder',
           base_url: null,
+          setting: expect.stringContaining(address),
         }),
       }),
       expect.anything()
     )
   )
+})
+
+test('reselecting Web Fetch keeps the saved proxy and clearing it restores direct access', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: 68,
+    models: 'web-fetch',
+    setting: JSON.stringify({ proxy: 'https://***:***@proxy.example:9443' }),
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(
+    screen.getByRole('option', { name: 'Web Fetch Built-in #68' })
+  )
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  const proxy = screen.getByLabelText('Proxy Address')
+  expect(proxy).toHaveValue('https://***:***@proxy.example:9443')
+  fireEvent.change(proxy, { target: { value: 'http://proxy.example:9443' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(proxy).toHaveAttribute('aria-invalid', 'true'))
+  expect(put).not.toHaveBeenCalled()
+  await user.clear(proxy)
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  const payload = put.mock.calls[0]?.[1] as Channel
+  expect(JSON.parse(payload.setting ?? '{}').proxy).toBe('')
 })
 
 test.each([
