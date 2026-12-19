@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,11 +67,68 @@ func parseStatusFilter(statusParam string) int {
 	}
 }
 
+// Compare decoded credentials, so whitespace, HTTPS casing and URL escapes
+// cannot turn a displayed mask into a replacement password.
+func maskedWebFetchProxyHost(raw string) (string, bool) {
+	proxy, err := common.ParseWebFetchProxyURL(raw)
+	if err != nil || proxy == nil || proxy.User == nil {
+		return "", false
+	}
+	password, _ := proxy.User.Password()
+	return proxy.Host, proxy.User.Username() == "***" && password == "***"
+}
+
 func clearChannelInfo(channel *model.Channel) {
 	if channel.ChannelInfo.IsMultiKey {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
 		channel.ChannelInfo.MultiKeyDisabledTime = nil
 	}
+	if channel.Type == constant.ChannelTypeWebFetch && channel.Setting != nil {
+		var setting dto.ChannelSettings
+		if common.UnmarshalJsonStr(*channel.Setting, &setting) != nil {
+			channel.Setting = nil
+			return
+		}
+		proxy, err := common.ParseWebFetchProxyURL(setting.Proxy)
+		if err != nil {
+			channel.Setting = nil
+		} else if proxy != nil && proxy.User != nil {
+			setting.Proxy = "https://***:***@" + proxy.Host
+			channel.SetSetting(setting)
+		}
+	}
+}
+
+// A masked URL can preserve credentials only for the original Web Fetch
+// channel and endpoint. Never forward an existing password to a new host.
+func restoreWebFetchProxy(origin, update *model.Channel) error {
+	if origin.Type != constant.ChannelTypeWebFetch && update.Type != constant.ChannelTypeWebFetch {
+		return nil
+	}
+	if update.Type != 0 && update.Type != constant.ChannelTypeWebFetch && update.Setting == nil {
+		if origin.GetSetting().Proxy != "" {
+			return common.NewMessage("Clear the Web Fetch proxy before changing providers")
+		}
+		return nil
+	}
+	next := update.GetSetting()
+	host, masked := maskedWebFetchProxyHost(next.Proxy)
+	if !masked {
+		return nil
+	}
+	old := origin.GetSetting()
+	proxy, err := common.ParseWebFetchProxyURL(old.Proxy)
+	if origin.Type != constant.ChannelTypeWebFetch || (update.Type != 0 && update.Type != origin.Type) ||
+		err != nil || proxy == nil || proxy.User == nil || !strings.EqualFold(host, proxy.Host) {
+		return common.NewMessage("Enter a valid HTTPS proxy URL for Web Fetch")
+	}
+	next.Proxy = old.Proxy
+	if reflect.DeepEqual(next, old) {
+		update.Setting = origin.Setting
+	} else {
+		update.SetSetting(next)
+	}
+	return nil
 }
 
 func channelIDsFromChannels(channels []*model.Channel) []int {
@@ -537,6 +595,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	}
 	if err := channel.ValidateSearchConfiguration(); err != nil {
 		return err
+	}
+	if isAdd && channel.Type == constant.ChannelTypeWebFetch {
+		if _, masked := maskedWebFetchProxyHost(channel.GetSetting().Proxy); masked {
+			return common.NewMessage("Enter a valid HTTPS proxy URL for Web Fetch")
+		}
 	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
@@ -1126,6 +1189,10 @@ func UpdateChannel(c *gin.Context) {
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := restoreWebFetchProxy(originChannel, &channel.Channel); err != nil {
 		common.ApiError(c, err)
 		return
 	}

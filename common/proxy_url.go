@@ -14,6 +14,16 @@ func ParseProxyURLStrict(rawProxyURL string) (*url.URL, error) {
 	return parsedURL, err
 }
 
+// Web Fetch sends proxy credentials and tunnels arbitrary public sites. Only
+// an authenticated TLS connection to the configured proxy may carry them.
+func ParseWebFetchProxyURL(raw string) (*url.URL, error) {
+	proxy, err := ParseProxyURLStrict(raw)
+	if err != nil || (proxy != nil && proxy.Scheme != "https") {
+		return nil, NewMessage("Enter a valid HTTPS proxy URL for Web Fetch")
+	}
+	return proxy, nil
+}
+
 // ParseProxyURLRuntime validates and normalizes a proxy URL for runtime use.
 // The boolean result reports whether a legacy path, query, or fragment was removed.
 func ParseProxyURLRuntime(rawProxyURL string) (*url.URL, bool, error) {

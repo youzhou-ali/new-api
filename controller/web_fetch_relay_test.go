@@ -1,12 +1,19 @@
 package controller
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -417,6 +424,7 @@ func TestWebFetchRelayRejectsInvalidRequests(t *testing.T) {
 	}{
 		{"model", `{"model":"brave-search","url":"https://example.com"}`, "application/json", "invalid_request", "model must be web-fetch"},
 		{"unknown field", fmt.Sprintf(`{"model":"web-fetch","url":%q,"headers":{}}`, server.URL), "application/json", "invalid_request", "Unsupported web fetch field"},
+		{"caller proxy", fmt.Sprintf(`{"model":"web-fetch","url":%q,"proxy":"https://proxy.example:9443"}`, server.URL), "application/json", "invalid_request", "Unsupported web fetch field"},
 		{"empty URL", `{"model":"web-fetch","url":""}`, "application/json", "invalid_request", "url is required"},
 		{"invalid URL", `{"model":"web-fetch","url":"ftp://example.com/"}`, "application/json", "invalid_url", "Invalid URL"},
 		{"non JSON", validBody, "text/plain", "invalid_request", "Web fetch requires application/json"},
@@ -538,9 +546,175 @@ func TestWebFetchRelayEnforcesPerKeyConcurrencyAndWindow(t *testing.T) {
 	assertWebFetchRelayError(t, windowLimited, http.StatusTooManyRequests, "rate_limit_exceeded")
 }
 
+func TestWebFetchRelayUsesChannelProxyAndPinsPublicAddresses(t *testing.T) {
+	engine, _, token := setupWebFetchRelay(t)
+	channel := addWebFetchRelayChannel(t, constant.ChannelTypeWebFetch, 10)
+	// Stand in for both TLS peers inside CONNECT. Local DNS is disabled.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"cloudflare-dns.com", "example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	config := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	var visits atomic.Int32
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "http/1.1", r.TLS.NegotiatedProtocol)
+		assert.Equal(t, http.MethodConnect, r.Method)
+		assert.Empty(t, r.Header.Get("Authorization"))
+		if r.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("web:pass@word")) {
+			http.Error(w, "proxy credentials rejected", http.StatusProxyAuthRequired)
+			return
+		}
+		if !assert.Contains(t, []string{"cloudflare-dns.com:443", "93.184.215.14:443", "93.184.215.14:80"}, r.Host) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if strings.HasSuffix(r.Host, ":443") {
+			conn = tls.Server(conn, config)
+		}
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.Equal(t, http.MethodGet, req.Method)
+		for _, name := range []string{"Authorization", "Proxy-Authorization", "Cookie", common.UsageRefKey} {
+			assert.Empty(t, req.Header.Get(name))
+		}
+		recorder := httptest.NewRecorder()
+		recorder.Header().Set("Connection", "close")
+		switch r.Host {
+		case "cloudflare-dns.com:443":
+			assert.Equal(t, "cloudflare-dns.com", req.Host)
+			assert.Equal(t, "/dns-query", req.URL.Path)
+			query := req.URL.Query()
+			assert.NotContains(t, req.URL.RawQuery, "private-query")
+			switch {
+			case query.Get("type") == "A" && query.Get("name") != "empty.example.com":
+				recorder.WriteString(`{"Status":0,"Answer":[{"type":1,"data":"93.184.215.14"}]}`)
+			case query.Get("name") == "internal.example.com":
+				recorder.WriteString(`{"Status":0,"Answer":[{"type":28,"data":"::ffff:10.0.0.1"}]}`)
+			default:
+				recorder.WriteString(`{"Status":0}`)
+			}
+		default:
+			visits.Add(1)
+			assert.Equal(t, "example.com", req.Host)
+			switch req.URL.Path {
+			case "/private":
+				http.Redirect(recorder, req, "https://internal.example.com/", http.StatusFound)
+			case "/next":
+				http.Redirect(recorder, req, "http://example.com/result", http.StatusFound)
+			default:
+				recorder.WriteString("via proxy")
+			}
+		}
+		assert.NoError(t, recorder.Result().Write(conn))
+	}))
+	// Both the resolver and the target need HTTP/1.1 CONNECT, even when
+	// the proxy's TLS endpoint also advertises HTTP/2.
+	proxy.EnableHTTP2 = true
+	proxy.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	proxy.StartTLS()
+	t.Cleanup(proxy.Close)
+	t.Cleanup(service.AllowWebFetchLoopbackForTest(proxy.Certificate(), cert))
+	address := strings.Replace(proxy.URL, "https://", "https://web:pass%40word@", 1)
+	require.NoError(t, model.DB.Model(channel).Update("setting", fmt.Sprintf(`{"proxy":%q}`, address)).Error)
+	request := webFetchRelayRequest(t.Context(), token.Key, `{"model":"web-fetch","url":"https://example.com/next?private-query"}`)
+	response := serveWebFetchRelay(engine, request)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.JSONEq(t, `{"url":"http://example.com/result","status":200,"content_type":"text/plain; charset=utf-8","body":"dmlhIHByb3h5"}`, response.Body.String())
+	assert.EqualValues(t, 2, visits.Load())
+	for _, target := range []string{
+		"https://example.com/private", "http://169.254.169.254/", "https://[::1]/", "http://localhost/",
+		"https://db.lan/", "https://metadata.google.internal/", "http://api.svc.cluster.local/",
+	} {
+		body := fmt.Sprintf(`{"model":"web-fetch","url":%q}`, target)
+		assertWebFetchRelayError(t, serveWebFetchRelay(engine, webFetchRelayRequest(t.Context(), token.Key, body)), 400, "blocked_address")
+	}
+	assert.EqualValues(t, 3, visits.Load())
+	badProxy := strings.Replace(address, "pass%40word", "bad-password", 1)
+	_, failure := service.WebFetchWithProxy(t.Context(), "https://93.184.215.14/", badProxy)
+	require.NotNil(t, failure)
+	assert.Equal(t, types.ErrorCode("connect_failed"), failure.Code)
+	assert.Equal(t, "proxy_auth", failure.Detail)
+	_, failure = service.WebFetchWithProxy(t.Context(), "https://empty.example.com/", address)
+	require.NotNil(t, failure)
+	assert.Equal(t, types.ErrorCode("dns_failed"), failure.Code)
+	assert.Equal(t, "doh_failed", failure.Detail)
+}
+
+func TestWebFetchProxyAdminEdits(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	channel := addWebFetchRelayChannel(t, constant.ChannelTypeWebFetch, 10)
+	const address = "https://fetch-user:private-password@proxy.example:9443"
+	const masked = "https://***:***@proxy.example:9443"
+	edit := func(proxy string, success bool, wantStored, wantDisplayed string) {
+		t.Helper()
+		body, err := common.Marshal(gin.H{
+			"id": channel.Id, "name": "web fetch", "setting": fmt.Sprintf(`{"proxy":%q}`, proxy),
+		})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel", bytes.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		require.NotContains(t, recorder.Body.String(), "private-password")
+		var response struct {
+			Success bool          `json:"success"`
+			Data    model.Channel `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.Equal(t, success, response.Success, recorder.Body.String())
+		if success {
+			assert.Equal(t, wantDisplayed, response.Data.GetSetting().Proxy)
+		}
+		stored, err := model.GetChannelById(channel.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, wantStored, stored.GetSetting().Proxy)
+	}
+	edit(address, true, address, masked)
+	edit(masked, true, address, masked)
+	edit("  "+masked+"  ", true, address, masked)
+	edit("HTTPS://***:***@proxy.example:9443/", true, address, masked)
+	edit("https://%2A%2A%2A:%2A%2A%2A@proxy.example:9443", true, address, masked)
+	edit("https://***:***@another.example:9443", false, address, "")
+	edit(" HTTPS://***:***@another.example:9443 ", false, address, "")
+	edit("https://***:***@proxy.example:4443", false, address, "")
+	edit("http://proxy.example:9443", false, address, "")
+	edit("", true, "", "")
+	edit(masked, false, "", "")
+}
+
 func TestWebFetchChannelConstraints(t *testing.T) {
 	channel := model.Channel{Type: constant.ChannelTypeWebFetch, Models: "web-fetch"}
 	require.NoError(t, channel.ValidateSearchConfiguration())
+	proxied := channel
+	proxied.Setting = common.GetPointer(`{"proxy":"https://fetch-user:private-password@proxy.example:9443"}`)
+	require.NoError(t, proxied.ValidateSearchConfiguration())
+	require.NoError(t, channel.ValidateSearchUpdate(&proxied))
+	for _, masked := range []string{" HTTPS://***:***@proxy.example:9443 ", "https://%2A%2A%2A:***@proxy.example:9443"} {
+		create := model.Channel{Type: constant.ChannelTypeWebFetch, Models: "web-fetch", Key: "placeholder"}
+		create.Setting = common.GetPointer(fmt.Sprintf(`{"proxy":%q}`, masked))
+		require.ErrorContains(t, validateChannel(&create, true), "HTTPS proxy")
+	}
+	allowed, _ := model.ChannelSatisfiesFilters(&proxied, "web-fetch", []hostdto.ChannelFilter{
+		{Kind: hostdto.FilterRequestPath, RequestPath: "/v1/fetch"},
+	})
+	assert.True(t, allowed)
 	for _, tc := range []struct {
 		path, model string
 		channelType int
@@ -567,7 +741,8 @@ func TestWebFetchChannelConstraints(t *testing.T) {
 		{"mapping", model.Channel{ModelMapping: common.GetPointer(`{"web-fetch":"brave-search"}`)}},
 		{"override", model.Channel{ParamOverride: common.GetPointer(`{"url":"https://example.com"}`)}},
 		{"passthrough", model.Channel{Setting: common.GetPointer(`{"pass_through_body_enabled":true}`)}},
-		{"proxy", model.Channel{Setting: common.GetPointer(`{"proxy":"http://proxy.example:8080"}`)}},
+		{"insecure proxy", model.Channel{Setting: common.GetPointer(`{"proxy":"http://proxy.example:8080"}`)}},
+		{"invalid proxy", model.Channel{Setting: common.GetPointer(`{"proxy":"https://proxy.example:9443/path"}`)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Error(t, channel.ValidateSearchUpdate(&tc.update))

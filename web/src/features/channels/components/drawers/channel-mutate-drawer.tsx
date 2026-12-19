@@ -68,6 +68,7 @@ import { JsonEditor } from '@/components/json-editor'
 import { LearnMore } from '@/components/learn-more'
 import { LoadingState } from '@/components/loading-state'
 import { MultiSelect } from '@/components/multi-select'
+import { PasswordInput } from '@/components/password-input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -889,6 +890,12 @@ export function ChannelMutateDrawer({
           )?.label
           form.setValue('name', label ? t(label) : `#${target.type}`)
         }
+      }
+      if (
+        providerTarget?.kind === 'builtin' &&
+        providerTarget.type === CHANNEL_TYPE_WEB_FETCH
+      ) {
+        form.setValue('proxy', '', { shouldDirty: true })
       }
       setProviderTarget(target)
       setChoosingProvider(false)
@@ -1841,12 +1848,27 @@ export function ChannelMutateDrawer({
         <FormItem>
           <FormLabel>{t('Proxy Address')}</FormLabel>
           <FormControl>
-            <Input placeholder={t('socks5://user:pass@host:port')} {...field} />
+            {isWebFetchChannel ? (
+              <PasswordInput
+                placeholder='https://user:pass@proxy.example:9443'
+                autoComplete='new-password'
+                {...field}
+              />
+            ) : (
+              <Input
+                placeholder={t('socks5://user:pass@host:port')}
+                {...field}
+              />
+            )}
           </FormControl>
           <FormDescription>
-            {t(
-              'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
-            )}
+            {isWebFetchChannel
+              ? t(
+                  'Use an HTTPS proxy for Web Fetch only. Leave blank for direct access. Replace the full URL to change saved credentials.'
+                )
+              : t(
+                  'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
+                )}
           </FormDescription>
           <FormMessage />
         </FormItem>
@@ -4830,9 +4852,9 @@ export function ChannelMutateDrawer({
                 className='space-y-4 disabled:opacity-60'
               >
                 {taskPollingFields}
+                {proxyFields}
                 {!isWebFetchChannel && (
                   <>
-                    {proxyFields}
                     {httpProtocolFields}
                     {httpShardsFields}
                     {tlsInsecureSkipVerifyFields}
