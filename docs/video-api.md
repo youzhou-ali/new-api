@@ -1,6 +1,6 @@
 # Cube 中转站视频生成 API
 
-Cube 通过中转站异步生成视频。Agent 先看 [Cube 接入](#cube-接入百炼视频)，按目标选 [HappyWan](#happywan-生成与延长) 或 [Animate Mix](#wan-animate-mix-换人)。直接调接口可从 [OpenAPI](openapi/relay.json) 选请求体，按 [HTTP 提交](#百炼视频的-http-调用) 和 [轮询下载](#轮询和下载) 执行。
+Cube 通过中转站异步生成视频。Agent 先看 [Cube 接入](#cube-接入百炼视频)，按目标选 [HappyWan 生成与延长](#happywan-生成与延长)、[HappyWan 编辑](#happywan-视频编辑) 或 [Animate Mix](#wan-animate-mix-换人)。直接调接口可从 [OpenAPI](openapi/relay.json) 选请求体，按 [HTTP 提交](#百炼视频的-http-调用) 和 [轮询下载](#轮询和下载) 执行。
 
 阿里云官方 API 文档见 [HappyWan 视频生成](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [万相 Wan 2.2 Animate Mix 视频换人](https://help.aliyun.com/zh/model-studio/wan-animate-mix-api)。官方示例中的百炼域名、Key 和异步请求头由中转站处理。百炼示例只使用已接入的 `happywan` 和 `wan2.2-animate-mix`，不要照抄优速版模型 ID。
 
@@ -31,7 +31,7 @@ curl --fail-with-body --silent --show-error \
 | `doubao-seedance-2-0-260128` | `480p`、`720p`、`1080p`、`4k` | 4–15 的整数，或 `-1` |
 | `doubao-seedance-2-5-260628` | `480p`、`720p`、`1080p` | 4–30 的整数，或 `-1` |
 | `MiniMax-H3` | `768P`、`2K` | 4–15 的整数 |
-| `happywan` | `480p`、`720p`、`1080p` | 2–45 的整数，省略或 `-1` 为智能时长 |
+| `happywan` | `480p`、`720p`、`1080p` | 2–45 的整数，省略或 `-1` 为智能时长。编辑必须用智能时长 |
 | `wan2.2-animate-mix` | 随参考视频 | 随参考视频（2–30 秒） |
 
 ## Cube 接入百炼视频
@@ -41,6 +41,7 @@ curl --fail-with-body --silent --show-error \
 | 在原片中把主角换成指定角色，尽量保留动作、表情、场景和镜头 | `wan2.2-animate-mix` | 一张角色图的链接、一段视频，`mode` 必选。先用 `wan-std` 预览，`wan-pro` 提高画质 |
 | 用文字生成，或指定开始、结束画面 | `happywan` | `reference_task_type=auto`，不传素材或传首帧、尾帧、首尾帧 |
 | 参考动作生成新镜头，可换场景、改时长 | `happywan` | `reference_task_type=reference`，提示词说明动作来源、角色和新场景 |
+| [按指令编辑原片](#happywan-视频编辑)，修改角色、场景、动作、风格或声音 | `happywan` | `reference_task_type=edit`，至少一段原片，`ratio=adaptive`，Cube 省略 `seconds` |
 | 在原片前、后或两端续拍 | `happywan` | `reference_task_type=extend`，只传视频，`ratio=adaptive`，提示词写明方向 |
 
 ### 让 Agent 发现模型
@@ -60,7 +61,7 @@ curl --fail-with-body --silent --show-error \
     "model": "happywan",
     "api_base": "http://relay:3000/v1",
     "timeout": 600,
-    "description": "文字或首尾帧生成用 auto。首帧用 first_frame，末帧 last_frame 须搭配首帧，单独指定末帧可在 options.input.media 中传 type 为 last_frame 的图片链接。参考图、视频、音频可单用或混用，填 reference_images、reference_videos、reference_audio，options.reference_task_type 设为 reference，提示词用图1、视频1、音频1指代。延长用 extend 和 ratio=adaptive，只填参考视频，说明前后方向。size 选 480p、720p、1080p，seconds 选 2–45，省略为智能时长。"
+    "description": "文字或首尾帧生成用 auto。首帧用 first_frame，末帧 last_frame 须搭配首帧，单独指定末帧可在 options.input.media 中传 type 为 last_frame 的图片链接。参考图、视频、音频可单用或混用，填 reference_images、reference_videos、reference_audio，options.reference_task_type 设为 reference，提示词用图1、视频1、音频1指代。编辑原片用 options.reference_task_type=edit，reference_videos 至少一段，可加图或音频，写清改动和保留项，ratio=adaptive，必须省略 seconds。改声音用 audio=true。延长用 extend 和 ratio=adaptive，只填视频，说明前后方向。size 选 480p、720p、1080p。非编辑任务 seconds 选 2–45，省略为智能时长。"
   },
   {
     "code": "cube-wan2.2-animate-mix",
@@ -86,7 +87,7 @@ curl --fail-with-body --silent --show-error \
 
 ## HappyWan 生成与延长
 
-[HappyWan 官方 API](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 定义了素材类型、组合和输出参数。下文中 `auto`、`reference`、`extend` 写在 Cube 的 `options.reference_task_type`。不指定时为 `auto`。有参考素材时建议明确选择任务类型，避免把参考动作生成和延长原片混淆。
+[HappyWan 官方 API](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 定义了素材类型、组合和输出参数。下文中 `auto`、`reference`、[`edit`](#happywan-视频编辑)、`extend` 写在 Cube 的 `options.reference_task_type`。不指定时为 `auto`。有参考素材时建议明确选择任务类型，区分生成新镜头、编辑原片和延长原片。
 
 ### 文生视频和图生视频
 
@@ -232,8 +233,8 @@ curl --fail-with-body --silent --show-error \
 | --- | --- | --- |
 | `prompt` | `input.prompt` | 工具必填，最多 8000 字符。HTTP 原生请求至少提供提示词和素材中的一项，提示词上限 25000 字符 |
 | `size` | `parameters.resolution` | `480p`、`720p`、`1080p`，原生写大写 P。默认 1080P。标准版不支持 4K、HDR |
-| `seconds` | `parameters.duration` | 2–45 的整数。智能时长在工具里省略，在 HTTP 原生参数中为 `-1`。延长时按上表区分新增和总时长 |
-| `ratio` | `parameters.ratio` | 默认 `adaptive`。也可用 `21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`。延长必须用 `adaptive` |
+| `seconds` | `parameters.duration` | 2–45 的整数。智能时长在工具里省略，在 HTTP 原生参数中为 `-1`。编辑只用智能时长。延长时按上表区分新增和总时长 |
+| `ratio` | `parameters.ratio` | 默认 `adaptive`。也可用 `21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`。编辑和延长必须用 `adaptive` |
 | `audio` | `parameters.audio` | 默认 `true`。设 `false` 生成无声视频，单价不变 |
 | `options.watermark` | `parameters.watermark` | 默认 `false`，设 `true` 添加水印 |
 | `options.return_last_frame` | `parameters.return_last_frame` | 默认 `false`，设 `true` 请求额外的尾帧图片 |
@@ -247,6 +248,108 @@ curl --fail-with-body --silent --show-error \
 | 参考音频 | `reference_audio` 最多 3 段 | `reference_audio` 最多 10 段。MP3/WAV，单段 2–45 秒，合计不超过 45 秒，每段不超过 15 MB，支持链接或音频 data URL |
 
 Cube 对内联图片和音频另有合计 16 MiB 的请求预算，按 Base64 编码后的大小计算。参考音频原文件共享 6 MiB 上限。用工具时同时满足工具和上游限制。HTTP 提交多份大素材时优先传链接。
+
+## HappyWan 视频编辑
+
+用 `edit` 在原片上修改指定内容，例如保留表演和镜头，只替换角色、背景或对白。想借用动作拍一个新镜头、另定时长时用 [`reference`](#参考生视频)。用一张角色图替换原片主角、无需文字控制时也可选 [Animate Mix](#wan-animate-mix-换人)。
+
+### 编辑参数
+
+| 用途 | Cube 的 `VideoGenerate` | HTTP 请求体 |
+| --- | --- | --- |
+| 指定编辑 | `options.reference_task_type` 填 `edit` | `parameters.reference_task_type` 填 `edit` |
+| 原片与指令 | `reference_videos` 至少填一段视频路径，`prompt` 说明改哪里、怎么改、保留什么 | `input.media` 至少一项 `reference_video`，指令写在 `input.prompt` |
+| 补充素材 | 可加 `reference_images`、`reference_audio` 或第二段参考视频。不要传首尾帧 | 追加 `reference_image`、`reference_audio` 或 `reference_video`。每类素材从 1 单独编号 |
+| 画幅与时长 | `ratio` 填 `adaptive`，**省略 `seconds`**。工具不接受负秒数 | `parameters.ratio` 填 `adaptive`，`parameters.duration` 填数字 `-1`。不能指定固定秒数 |
+| 画质与声音 | `size` 可选 `480p`、`720p`、`1080p`。需要对白、环境声或配乐时设 `audio=true` | `parameters.resolution` 用大写 P，默认 `1080P`。`parameters.audio` 默认 `true`，`false` 会去掉整条音轨 |
+
+素材规格和数量见[参数与素材上限](#happywan-参数与素材上限)。下例把待编辑原片放在视频列表首位，提示词称它为“视频1”。多段视频要写清哪段是原片、哪段只提供动作或运镜。参考音频用来指导生成，`audio` 决定成片是否带声音。若要原声完全一致，下载后按成片时长对齐并合回原音轨。
+
+### 编辑示例
+
+[百炼 API](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 支持以下四种素材组合。每个 JSON 都是一次独立的 `VideoGenerate` 调用。右列示例名可用于[提取 HTTP 请求体](#直接提交-json)。
+
+| 素材组合 | 适用场景 | OpenAPI 示例名 |
+| --- | --- | --- |
+| 仅视频 | 增删物体、改背景、材质、画风、光线、表情或镜头，调整画质，修改对白和配乐。也可传第二段视频参考动作 | `editVideo`、`editSound`、`editMotion` |
+| 视频＋图片 | 按图片替换角色、商品或场景 | `editVideoImage` |
+| 视频＋音频 | 参考声音修改对白或配乐 | `editVideoAudio` |
+| 视频＋图片＋音频 | 同时指定画面和声音的修改目标 | `editAll` |
+
+**只改原片的某一段**。在提示词中用时间、镜头编号或画面事件指定修改范围。模型返回编辑后的整段视频。局部修改的起止位置和保留效果需要看成片确认。
+
+```json
+{
+  "model": "cube-happywan",
+  "prompt": "编辑视频1，只在第1至3秒让桌上的纸鹤发出柔和的金光。其余时段保持原样，全程保留原机位、人物动作和现场声。",
+  "reference_videos": ["clip.mp4"],
+  "size": "720p",
+  "ratio": "adaptive",
+  "audio": true,
+  "options": {"reference_task_type": "edit"}
+}
+```
+
+沿用上例时，也可以按下表修改视频列表和提示词，两种用法都保持 `audio=true`。
+
+| 示例 | `reference_videos` | 替换后的 `prompt` |
+| --- | --- | --- |
+| 只改声音 `editSound` | `["clip.mp4"]` | 编辑视频1，去掉背景音乐，保留对白和现场声，画面和剪辑不变。 |
+| 借用另一段动作 `editMotion` | `["clip.mp4", "motion.mp4"]` | 编辑视频1，主角转身后改用视频2中的招手动作。只参考视频2的动作，保留视频1的人物外形、背景、机位和声音。 |
+
+**按角色图换人**。HappyWan 可直接填本地角色图路径。此例生成静音视频，需要保留声音时改为 `audio=true` 并在提示词里说明。
+
+```json
+{
+  "model": "cube-happywan",
+  "prompt": "用图1中的角色替换视频1中的人物，保持原动作、背景和镜头运动。",
+  "reference_videos": ["clip.mp4"],
+  "reference_images": ["actor.png"],
+  "size": "720p",
+  "ratio": "adaptive",
+  "audio": false,
+  "options": {"reference_task_type": "edit"}
+}
+```
+
+**按参考音频修改配乐**。`reference_audio` 是音频文件路径列表。
+
+```json
+{
+  "model": "cube-happywan",
+  "prompt": "编辑视频1，参考音频1的鼓点和曲风重新配乐。保留画面、对白和脚步声，有对白时降低音乐音量。",
+  "reference_videos": ["clip.mp4"],
+  "reference_audio": ["beat.mp3"],
+  "size": "720p",
+  "ratio": "adaptive",
+  "audio": true,
+  "options": {"reference_task_type": "edit"}
+}
+```
+
+**同时改角色和配乐**。用同一条指令分别指定图像和声音的来源。
+
+```json
+{
+  "model": "cube-happywan",
+  "prompt": "编辑视频1的第二个镜头，把主角换成图1的角色，配乐节奏参考音频1。保留原表演、机位和对白，其余镜头不动。",
+  "reference_videos": ["clip.mp4"],
+  "reference_images": ["actor.png"],
+  "reference_audio": ["beat.mp3"],
+  "size": "720p",
+  "ratio": "adaptive",
+  "audio": true,
+  "options": {"reference_task_type": "edit"}
+}
+```
+
+更多分时段和多素材写法见[百炼编辑指南](https://help.aliyun.com/zh/model-studio/happywan-guide)和[官方提示词指南](https://help.aliyun.com/zh/model-studio/happywan-video-generation-prompt-guide)。
+
+### 编辑时长与费用
+
+编辑结果可能比原片短约 0.2 秒，剪辑或对齐声音时以实际成片为准。`GET /v1/videos/{id}` 返回的 `seconds` 是输出时长（如果上游提供）。在[百炼原生查询](#百炼原生接口)中，`usage.input_video_duration` 是所有输入视频的总秒数，`usage.output_video_duration` 是成片秒数。计费字段 `usage.duration` 已包含两者，无需再加一次原片时长。
+
+例如 720P 编辑先按 45 秒输入和 45 秒输出预扣 54 元。若输入 5 秒、输出 4.8 秒，按 `9.8 × 0.60 = 5.88` 元结算，退回差额。具体档位和异常处理见[预扣与结算](#预扣与结算)。
 
 ## Wan Animate Mix 换人
 
@@ -329,6 +432,22 @@ Cube 对内联图片和音频另有合计 16 MiB 的请求预算，按 Base64 �
 }
 ```
 
+**HappyWan 编辑原片**。对应上面的[按角色图换人](#编辑示例)和 OpenAPI 示例 `editVideoImage`。HTTP 直接传原片和角色图链接，`duration` 用数字 `-1`。
+
+```json
+{
+  "model": "happywan",
+  "input": {
+    "prompt": "用图1中的角色替换视频1中的人物，保持原动作、背景和镜头运动。",
+    "media": [
+      {"type": "reference_video", "url": "https://cdn.example/clip.mp4"},
+      {"type": "reference_image", "url": "https://cdn.example/actor.png"}
+    ]
+  },
+  "parameters": {"reference_task_type": "edit", "resolution": "720P", "duration": -1, "ratio": "adaptive", "audio": false}
+}
+```
+
 **Animate Mix 换人**。注意模型 ID 里的点号和连字符。把 `mode` 改为 `wan-pro` 即可选择专业版。
 
 ```json
@@ -346,10 +465,10 @@ Cube 对内联图片和音频另有合计 16 MiB 的请求预算，按 Base64 �
 }
 ```
 
-[OpenAPI](openapi/relay.json) 的 `POST /v1/videos` 提供每种用法的完整请求。可在中转站仓库根目录按上文示例名提取一个请求体，保存为 `request.json`。下例选 `extendAfter`。素材路径按需替换，已有请求体时跳过提取。
+[OpenAPI](openapi/relay.json) 的 `POST /v1/videos` 提供每种用法的完整请求。可在中转站仓库根目录按上文示例名提取一个请求体，保存为 `request.json`。下例选 `editVideoImage`。素材路径按需替换，已有请求体时跳过提取。
 
 ```bash
-jq -e --arg name extendAfter \
+jq -e --arg name editVideoImage \
   '.paths["/v1/videos"].post.requestBody.content["application/json"].examples[$name].value' \
   docs/openapi/relay.json > request.json
 ```
@@ -396,26 +515,9 @@ jq '{
 
 `metadata_json` 是一个序列化一次的 JSON 对象。Cube 将 `options` 的字段直接放进该对象。用 JSON 调用兼容接口时，相同内容放在 `metadata` 对象里。两种兼容写法都不要同时传顶层 `input`。
 
+编辑时可对照 OpenAPI 的 multipart 示例 `happywanEdit`。表单中省略 `seconds` 和 `duration`，把 `reference_task_type` 设为 `edit`，`ratio` 设为 `adaptive`，连同 `content` 一起序列化到 `metadata_json`。中转站将时长转换为 `parameters.duration=-1`。
+
 HappyWan 兼容写法中，顶层 `seconds` 和 `duration` 同时提供时必须相等。两者都省略时才读取 `metadata.duration`。Cube 工具不能在 `options` 里写 `duration`、`seconds`、`size`、`resolution` 或 `ratio`。
-
-<details>
-<summary>已有的 HappyWan 视频编辑 HTTP 示例</summary>
-
-```json
-{
-  "model": "happywan",
-  "input": {
-    "prompt": "用图1中的角色替换视频1中的人物，保持原动作、背景和镜头运动。",
-    "media": [
-      {"type": "reference_video", "url": "https://cdn.example/clip.mp4"},
-      {"type": "reference_image", "url": "https://cdn.example/actor.png"}
-    ]
-  },
-  "parameters": {"reference_task_type": "edit", "resolution": "720P", "duration": -1, "ratio": "adaptive", "audio": false}
-}
-```
-
-</details>
 
 ### 百炼原生接口
 
@@ -468,6 +570,7 @@ HappyWan 要额外取尾帧时，在 `parameters`、兼容写法的 `metadata` �
 | --- | --- |
 | 中转站能看到模型，`MediaModelList` 没列出 | 核对 Cube 当前加载的 `deployments`、`kind=video` 和空间 Owner 的可用模型。两个目录独立维护 |
 | Mix 提示缺少图片或视频链接 | 检查 `options.image_url` 和单个 `reference_videos` 路径。图片不能是 data URL。确认两个链接未过期且公网可读 |
+| `edit requires a reference video, adaptive ratio and smart duration` | 至少传一段 `reference_video`，设 `ratio=adaptive`。Cube 删掉 `seconds`，HTTP 原生请求设 `parameters.duration=-1` |
 | HappyWan 提示帧和参考素材冲突 | 固定开头或结尾用帧，参考角色或动作用参考素材。一次请求只选一组 |
 | 额度足够生成几秒却被拒 | 对照[预扣与结算](#预扣与结算)检查预扣上限。例如 5 秒标准版 Mix 预扣 18 元，成功输出 5 秒后按 3 元结算 |
 | 上游提示真人、肖像或内容审核限制 | 两个模型都受上游审核约束。核对素材授权和上游错误码，不能保证任意真人参考片通过。不要重复提交同一被拒请求 |

@@ -573,7 +573,7 @@
                     "type": "string"
                   },
                   "seconds": {
-                    "description": "生成秒数。HappyWan 省略时使用智能时长，Animate Mix 随参考视频",
+                    "description": "生成秒数。HappyWan 省略时使用智能时长，编辑时请省略。Animate Mix 随参考视频",
                     "example": "5",
                     "type": "string"
                   },
@@ -589,7 +589,7 @@
                   },
                   "metadata_json": {
                     "type": "string",
-                    "description": "序列化一次的 JSON 对象，含 content、比例和模型选项。与 metadata 二选一"
+                    "description": "序列化一次的 JSON 对象，与 metadata 二选一。HappyWan 编辑时设置 reference_task_type=edit 和 ratio=adaptive，content 中至少一项的 role 为 reference_video"
                   }
                 },
                 "required": [
@@ -605,6 +605,15 @@
                     "seconds": "5",
                     "size": "720p",
                     "metadata_json": "{\"reference_task_type\":\"reference\",\"ratio\":\"16:9\",\"content\":[{\"type\":\"image_url\",\"role\":\"reference_image\",\"image_url\":{\"url\":\"https://cdn.example/actor.png\"}},{\"type\":\"video_url\",\"role\":\"reference_video\",\"video_url\":{\"url\":\"https://cdn.example/clip.mp4\"}}]}"
+                  }
+                },
+                "happywanEdit": {
+                  "summary": "HappyWan 编辑原片，按角色图换人并输出静音视频",
+                  "value": {
+                    "model": "happywan",
+                    "prompt": "用图1中的角色替换视频1中的人物，保持原动作、背景和镜头运动。",
+                    "size": "720p",
+                    "metadata_json": "{\"reference_task_type\":\"edit\",\"ratio\":\"adaptive\",\"generate_audio\":false,\"content\":[{\"type\":\"video_url\",\"role\":\"reference_video\",\"video_url\":{\"url\":\"https://cdn.example/clip.mp4\"}},{\"type\":\"image_url\",\"role\":\"reference_image\",\"image_url\":{\"url\":\"https://cdn.example/actor.png\"}}]}"
                   }
                 },
                 "wanAnimateMix": {
@@ -639,7 +648,7 @@
                       },
                       "media": {
                         "type": "array",
-                        "description": "HappyWan 素材。首尾帧和参考素材分开提交。",
+                        "description": "HappyWan 素材。首尾帧和参考素材分开提交。编辑时至少提供一个 reference_video，可再加图片、视频或音频，在 prompt 中标明原片和各素材的用途。",
                         "items": {
                           "type": "object",
                           "required": [
@@ -674,12 +683,12 @@
                   },
                   "parameters": {
                     "type": "object",
-                    "description": "HappyWan 的 reference_task_type 可选 auto、reference、edit 或 extend。文生和首尾帧使用 auto，延长只用视频且 ratio=adaptive。Animate Mix 必填 mode，取 wan-std 或 wan-pro。",
+                    "description": "HappyWan 的 reference_task_type 可选 auto、reference、edit 或 extend。文生和首尾帧使用 auto。编辑原片用 edit，要求视频、ratio=adaptive 和 duration=-1。延长只用视频且 ratio=adaptive。Animate Mix 必填 mode，取 wan-std 或 wan-pro。",
                     "additionalProperties": true,
                     "properties": {
                       "reference_task_type": {
                         "type": "string",
-                        "description": "HappyWan 任务类型。auto 自动，reference 参考生成，extend 视频延长，edit 编辑"
+                        "description": "HappyWan 任务类型。auto 自动，reference 参考素材生成新镜头，edit 按指令修改原片的画面或声音，extend 视频延长"
                       },
                       "resolution": {
                         "type": "string",
@@ -687,15 +696,15 @@
                       },
                       "duration": {
                         "type": "integer",
-                        "description": "HappyWan 输出秒数为 2–45 的整数或智能时长 -1。单向延长填新增时长，双向延长填含原片的总时长"
+                        "description": "HappyWan 输出秒数为 2–45 的整数或智能时长 -1。编辑必须用 -1，输出可能比输入短约 0.2 秒。单向延长填新增时长，双向延长填含原片的总时长"
                       },
                       "ratio": {
                         "type": "string",
-                        "description": "HappyWan 画幅为 adaptive、21:9、16:9、4:3、1:1、3:4 或 9:16。延长用 adaptive"
+                        "description": "HappyWan 画幅为 adaptive、21:9、16:9、4:3、1:1、3:4 或 9:16。编辑和延长必须用 adaptive"
                       },
                       "audio": {
                         "type": "boolean",
-                        "description": "HappyWan 是否输出声音，默认 true"
+                        "description": "HappyWan 是否输出声音，默认 true。编辑对白或配乐时保持 true，false 会移除整条音轨"
                       },
                       "return_last_frame": {
                         "type": "boolean",
@@ -729,7 +738,7 @@
                   },
                   "seconds": {
                     "type": "integer",
-                    "description": "兼容写法的输出时长，单位为秒"
+                    "description": "兼容写法的输出时长，单位为秒。HappyWan 编辑时省略或填 -1"
                   },
                   "size": {
                     "type": "string",
@@ -997,6 +1006,158 @@
                       "resolution": "720P",
                       "duration": 5,
                       "ratio": "16:9",
+                      "audio": true
+                    }
+                  }
+                },
+                "editVideo": {
+                  "summary": "HappyWan 编辑原片 · 按时段改画面",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "编辑视频1，只在第1至3秒让桌上的纸鹤发出柔和的金光。其余时段保持原样，全程保留原机位、人物动作和现场声。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
+                      "audio": true
+                    }
+                  }
+                },
+                "editSound": {
+                  "summary": "HappyWan 编辑原片 · 只改声音",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "编辑视频1，去掉背景音乐，保留对白和现场声，画面和剪辑不变。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
+                      "audio": true
+                    }
+                  }
+                },
+                "editMotion": {
+                  "summary": "HappyWan 编辑原片 · 用第二段视频修改动作",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "编辑视频1，主角转身后改用视频2中的招手动作。只参考视频2的动作，保留视频1的人物外形、背景、机位和声音。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        },
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
+                      "audio": true
+                    }
+                  }
+                },
+                "editVideoImage": {
+                  "summary": "HappyWan 编辑原片 · 按角色图换人",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "用图1中的角色替换视频1中的人物，保持原动作、背景和镜头运动。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        },
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
+                      "audio": false
+                    }
+                  }
+                },
+                "editVideoAudio": {
+                  "summary": "HappyWan 编辑原片 · 按音频重新配乐",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "编辑视频1，参考音频1的鼓点和曲风重新配乐。保留画面、对白和脚步声，有对白时降低音乐音量。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        },
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
+                      "audio": true
+                    }
+                  }
+                },
+                "editAll": {
+                  "summary": "HappyWan 编辑原片 · 用图片和音频同时改画面与声音",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "编辑视频1的第二个镜头，把主角换成图1的角色，配乐节奏参考音频1。保留原表演、机位和对白，其余镜头不动。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/clip.mp4"
+                        },
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        },
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "edit",
+                      "resolution": "720P",
+                      "duration": -1,
+                      "ratio": "adaptive",
                       "audio": true
                     }
                   }
