@@ -160,6 +160,8 @@ Seedance 2.5 还可透传视频编辑和延长参数。编辑时指定 `omni_ref
 
 使用前文的 `/v1/videos` 混合参考写法时，HappyWan 在 `metadata` 中指定 `reference_task_type`，换人模型指定 `mode` 并传各一条 `reference_image` 和 `reference_video` 公网链接。
 
+已配置 `wan2.2-animate-mix` 的 Cube 如果把 `reference_images` 编成 Base64，换人请求会被拒。已有可访问的角色图链接时，`VideoGenerate` 可用 `options={"mode":"wan-std","image_url":"https://cdn.example/actor.png"}`，参考片仍填 `reference_videos`，省略 `reference_images`。Cube 会把 `options` 中的字段放进 `metadata_json`。
+
 ### 预扣与结算
 
 内置价格按[百炼北京区价目表](https://help.aliyun.com/zh/model-studio/model-pricing)换算，沿用中转站每美元 7.30 元的汇率。失败任务退回预扣。以下单价均为人民币，未叠加管理员自定义价格或分组倍率。

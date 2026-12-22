@@ -688,19 +688,24 @@ func TestAlibabaHappyWan(t *testing.T) {
 func TestAlibabaAnimateMix(t *testing.T) {
 	plugin := newAlibabaPlugin(t)
 	input := map[string]any{"image_url": "https://cdn.example/actor.png", "video_url": "https://cdn.example/clip.mp4", "watermark": false}
-	t.Run("reference image and video URLs with omitted flags", func(t *testing.T) {
-		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
-			"model": "wan2.2-animate-mix", "body": map[string]any{"kind": "multipart", "fields": map[string][]string{
-				"prompt": {"unused"}, "seconds": {"5"}, "size": {"720p"},
-				"metadata_json": {`{"mode":"wan-std","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example/clip.mp4"}},{"type":"image_url","role":"reference_image","image_url":{"url":"https://cdn.example/actor.png"}}]}`},
-			}},
+	for name, metadata := range map[string]string{
+		"reference image and video URLs":              `{"mode":"wan-std","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example/clip.mp4"}},{"type":"image_url","role":"reference_image","image_url":{"url":"https://cdn.example/actor.png"}}]}`,
+		"Cube options.image_url and reference_videos": `{"mode":"wan-std","image_url":"https://cdn.example/actor.png","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example/clip.mp4"}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": "wan2.2-animate-mix", "body": map[string]any{"kind": "multipart", "fields": map[string][]string{
+					"prompt": {"unused"}, "seconds": {"5"}, "size": {"720p"},
+					"metadata_json": {metadata},
+				}},
+			})
+			require.NoError(t, err)
+			body, facts, _ := submitAlibabaRequest(t, plugin, "wan2.2-animate-mix", alibabaObject(t, value)["requestBody"].(map[string]any))
+			assert.Equal(t, map[string]any{"image_url": input["image_url"], "video_url": input["video_url"]}, body["input"])
+			assert.Equal(t, map[string]any{"mode": "wan-std"}, body["parameters"])
+			assert.Equal(t, float64(30), facts["seconds"])
 		})
-		require.NoError(t, err)
-		body, facts, _ := submitAlibabaRequest(t, plugin, "wan2.2-animate-mix", alibabaObject(t, value)["requestBody"].(map[string]any))
-		assert.Equal(t, map[string]any{"image_url": input["image_url"], "video_url": input["video_url"]}, body["input"])
-		assert.Equal(t, map[string]any{"mode": "wan-std"}, body["parameters"])
-		assert.Equal(t, float64(30), facts["seconds"])
-	})
+	}
 	for _, mode := range []string{"wan-std", "wan-pro"} {
 		t.Run(mode, func(t *testing.T) {
 			parameters := map[string]any{"mode": mode, "check_image": false, "extension": map[string]any{"value": 0}}
@@ -715,6 +720,7 @@ func TestAlibabaAnimateMix(t *testing.T) {
 		})
 	}
 	for name, req := range map[string]map[string]any{
+		"inline image":  {"image_url": "data:image/png;base64,YQ==", "video_url": input["video_url"], "mode": "wan-std"},
 		"missing video": {"image_url": input["image_url"], "mode": "wan-std"},
 		"missing image": {"video_url": input["video_url"], "mode": "wan-std"},
 		"missing mode":  {"input": input},
