@@ -548,9 +548,9 @@
     },
     "/v1/videos": {
       "post": {
-        "summary": "创建视频 ",
+        "summary": "创建视频",
         "deprecated": false,
-        "description": "OpenAI 兼容的视频生成接口。\n\n参考文档: https://platform.openai.com/docs/api-reference/videos/create\n",
+        "description": "创建异步视频任务。使用中转站模型令牌，保存响应中的 id 并轮询 GET /v1/videos/{task_id}。Cube 通过 multipart 的 metadata_json 传参考素材和模型选项。百炼模型也接受 JSON 格式的 input 和 parameters，使用这种格式时不要混入顶层 seconds、size 或 metadata。\n\n参考阿里云官方 API [HappyWan](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [Wan Animate Mix](https://help.aliyun.com/zh/model-studio/wan-animate-mix-api)。其他兼容模型参见 [OpenAI 视频接口](https://platform.openai.com/docs/api-reference/videos/create)。",
         "operationId": "createVideo",
         "tags": [
           "视频生成/Sora兼容格式"
@@ -563,31 +563,541 @@
                 "type": "object",
                 "properties": {
                   "model": {
-                    "description": "模型名称",
-                    "example": "sora-2",
+                    "description": "中转站模型 ID，例如 happywan 或 wan2.2-animate-mix",
+                    "example": "happywan",
                     "type": "string"
                   },
                   "prompt": {
-                    "description": "提示词",
-                    "example": "cute cat dance",
+                    "description": "提示词。Cube 工具要求填写，Animate Mix 不使用此字段",
+                    "example": "纸鹤从桌边飞向窗外。",
                     "type": "string"
                   },
                   "seconds": {
-                    "description": "生成秒数",
-                    "example": "8",
+                    "description": "生成秒数。HappyWan 省略时使用智能时长，Animate Mix 随参考视频",
+                    "example": "5",
                     "type": "string"
                   },
                   "input_reference": {
                     "format": "binary",
                     "type": "string",
-                    "description": "参考图片文件",
+                    "description": "本地首帧图文件。Animate Mix 只接受链接",
                     "example": ""
+                  },
+                  "size": {
+                    "type": "string",
+                    "description": "分辨率档位。HappyWan 可选 480p、720p、1080p，Animate Mix 省略"
+                  },
+                  "metadata_json": {
+                    "type": "string",
+                    "description": "序列化一次的 JSON 对象，含 content、比例和模型选项。与 metadata 二选一"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              },
+              "examples": {
+                "happywanReference": {
+                  "summary": "HappyWan 参考角色和动作生成新镜头",
+                  "value": {
+                    "model": "happywan",
+                    "prompt": "让图1的角色跟随视频1的动作在海边转身。",
+                    "seconds": "5",
+                    "size": "720p",
+                    "metadata_json": "{\"reference_task_type\":\"reference\",\"ratio\":\"16:9\",\"content\":[{\"type\":\"image_url\",\"role\":\"reference_image\",\"image_url\":{\"url\":\"https://cdn.example/actor.png\"}},{\"type\":\"video_url\",\"role\":\"reference_video\",\"video_url\":{\"url\":\"https://cdn.example/clip.mp4\"}}]}"
+                  }
+                },
+                "wanAnimateMix": {
+                  "summary": "Animate Mix 使用角色图链接换人",
+                  "value": {
+                    "model": "wan2.2-animate-mix",
+                    "prompt": "将主角替换为指定角色。",
+                    "metadata_json": "{\"mode\":\"wan-std\",\"image_url\":\"https://cdn.example/actor.png\",\"check_image\":true,\"content\":[{\"type\":\"video_url\",\"role\":\"reference_video\",\"video_url\":{\"url\":\"https://cdn.example/clip.mp4\"}}]}"
+                  }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "description": "中转站模型 ID"
+                  },
+                  "input": {
+                    "type": "object",
+                    "description": "HappyWan 用 prompt 和 media，文生时省略 media。首尾帧和多素材参考不能混用。Animate Mix 用 image_url 和 video_url，均需可下载链接。Mix 的水印开关放在 input.watermark。",
+                    "additionalProperties": true,
+                    "properties": {
+                      "prompt": {
+                        "type": "string",
+                        "description": "HappyWan 提示词。图1、视频1、音频1分别指各类型的第一个参考素材"
+                      },
+                      "media": {
+                        "type": "array",
+                        "description": "HappyWan 素材。首尾帧和参考素材分开提交。",
+                        "items": {
+                          "type": "object",
+                          "required": [
+                            "type",
+                            "url"
+                          ],
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "description": "帧为 first_frame 或 last_frame。参考素材为 reference_image、reference_video 或 reference_audio"
+                            },
+                            "url": {
+                              "type": "string",
+                              "description": "可下载的素材链接。HappyWan 的图像和音频也可用 data URL，视频只能用链接"
+                            }
+                          }
+                        }
+                      },
+                      "image_url": {
+                        "type": "string",
+                        "description": "Animate Mix 角色图链接，图片不超过 5 MB，不支持 Base64"
+                      },
+                      "video_url": {
+                        "type": "string",
+                        "description": "Animate Mix 参考视频链接，时长 2–30 秒，不超过 200 MB"
+                      },
+                      "watermark": {
+                        "type": "boolean",
+                        "description": "Animate Mix 是否添加水印，默认 false"
+                      }
+                    }
+                  },
+                  "parameters": {
+                    "type": "object",
+                    "description": "HappyWan 的 reference_task_type 可选 auto、reference、edit 或 extend。文生和首尾帧使用 auto，延长只用视频且 ratio=adaptive。Animate Mix 必填 mode，取 wan-std 或 wan-pro。",
+                    "additionalProperties": true,
+                    "properties": {
+                      "reference_task_type": {
+                        "type": "string",
+                        "description": "HappyWan 任务类型。auto 自动，reference 参考生成，extend 视频延长，edit 编辑"
+                      },
+                      "resolution": {
+                        "type": "string",
+                        "description": "HappyWan 分辨率为 480P、720P 或 1080P，默认 1080P"
+                      },
+                      "duration": {
+                        "type": "integer",
+                        "description": "HappyWan 输出秒数为 2–45 的整数或智能时长 -1。单向延长填新增时长，双向延长填含原片的总时长"
+                      },
+                      "ratio": {
+                        "type": "string",
+                        "description": "HappyWan 画幅为 adaptive、21:9、16:9、4:3、1:1、3:4 或 9:16。延长用 adaptive"
+                      },
+                      "audio": {
+                        "type": "boolean",
+                        "description": "HappyWan 是否输出声音，默认 true"
+                      },
+                      "return_last_frame": {
+                        "type": "boolean",
+                        "description": "HappyWan 是否返回 JPEG 尾帧，默认 false"
+                      },
+                      "watermark": {
+                        "type": "boolean",
+                        "description": "HappyWan 是否添加水印，默认 false"
+                      },
+                      "output_format": {
+                        "type": "string",
+                        "description": "HappyWan 输出 mp4 或 mov，默认 mp4"
+                      },
+                      "dynamic_range": {
+                        "type": "string",
+                        "description": "当前 HappyWan 标准版支持 sdr"
+                      },
+                      "mode": {
+                        "type": "string",
+                        "description": "Animate Mix 必填，标准版 wan-std 或专业版 wan-pro"
+                      },
+                      "check_image": {
+                        "type": "boolean",
+                        "description": "Animate Mix 生成前是否检查角色图，默认 true"
+                      }
+                    }
+                  },
+                  "prompt": {
+                    "type": "string",
+                    "description": "兼容写法的提示词"
+                  },
+                  "seconds": {
+                    "type": "integer",
+                    "description": "兼容写法的输出时长，单位为秒"
+                  },
+                  "size": {
+                    "type": "string",
+                    "description": "兼容写法的分辨率档位"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "description": "兼容写法中传入的扩展参数，内容对应表单里的 metadata_json",
+                    "additionalProperties": true
                   }
                 }
               },
-              "examples": {}
+              "examples": {
+                "text": {
+                  "summary": "HappyWan 文生视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "固定机位拍摄木桌，一只红色纸鹤振翅飞向窗外，窗帘轻轻摆动。"
+                    },
+                    "parameters": {
+                      "reference_task_type": "auto",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": false
+                    }
+                  }
+                },
+                "firstFrame": {
+                  "summary": "HappyWan 首帧生视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "从图中的折纸开始，纸鹤慢慢展开双翅飞离桌面。",
+                      "media": [
+                        {
+                          "type": "first_frame",
+                          "url": "https://cdn.example/start.png"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "auto",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "adaptive"
+                    }
+                  }
+                },
+                "lastFrame": {
+                  "summary": "HappyWan 尾帧生视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "从空桌面开始，纸鹤飞回画面并落在指定的结束位置。",
+                      "media": [
+                        {
+                          "type": "last_frame",
+                          "url": "https://cdn.example/end.png"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "auto",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "adaptive"
+                    }
+                  }
+                },
+                "firstLastFrame": {
+                  "summary": "HappyWan 首尾帧生视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "纸鹤从桌边飞到书架，镜头平稳跟随，自然过渡到尾帧。",
+                      "media": [
+                        {
+                          "type": "first_frame",
+                          "url": "https://cdn.example/start.png"
+                        },
+                        {
+                          "type": "last_frame",
+                          "url": "https://cdn.example/end.png"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "auto",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "adaptive",
+                      "return_last_frame": true
+                    }
+                  }
+                },
+                "refImage": {
+                  "summary": "HappyWan 仅图",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "保留图1的角色造型，让角色转身向镜头挥手。",
+                      "media": [
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": false
+                    }
+                  }
+                },
+                "refVideo": {
+                  "summary": "HappyWan 仅视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "参照视频1的运镜和运动节奏，改在雪地中拍摄。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": false
+                    }
+                  }
+                },
+                "refAudio": {
+                  "summary": "HappyWan 仅音频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "让舞台灯光跟随音频1的鼓点明灭。",
+                      "media": [
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": true
+                    }
+                  }
+                },
+                "refImageVideo": {
+                  "summary": "HappyWan 图＋视频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "让图1的角色按视频1的节奏转身、抬手，在海边木栈道上完成同一组动作。保持图1的服装和脸部特征。",
+                      "media": [
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        },
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": false
+                    }
+                  }
+                },
+                "refImageAudio": {
+                  "summary": "HappyWan 图＋音频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "让图1的角色按音频1的节奏跳舞。",
+                      "media": [
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        },
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": true
+                    }
+                  }
+                },
+                "refVideoAudio": {
+                  "summary": "HappyWan 视频＋音频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "参照视频1的舞步，按音频1的节拍安排动作。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        },
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": true
+                    }
+                  }
+                },
+                "refAll": {
+                  "summary": "HappyWan 图＋视频＋音频",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "用图1的角色复刻视频1的舞步，按音频1的节奏落脚。",
+                      "media": [
+                        {
+                          "type": "reference_image",
+                          "url": "https://cdn.example/actor.png"
+                        },
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        },
+                        {
+                          "type": "reference_audio",
+                          "url": "https://cdn.example/beat.mp3"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "reference",
+                      "resolution": "720P",
+                      "duration": 5,
+                      "ratio": "16:9",
+                      "audio": true
+                    }
+                  }
+                },
+                "extendBefore": {
+                  "summary": "HappyWan 向前延长",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "向前延长视频1，补出角色进屋并走向桌子的过程。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "extend",
+                      "resolution": "720P",
+                      "duration": 3,
+                      "ratio": "adaptive"
+                    }
+                  }
+                },
+                "extendAfter": {
+                  "summary": "HappyWan 向后延长",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "向后延长视频1，角色从桌上拿起纸鹤，递向镜头。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "extend",
+                      "resolution": "720P",
+                      "duration": 4,
+                      "ratio": "adaptive"
+                    }
+                  }
+                },
+                "extendBoth": {
+                  "summary": "HappyWan 双向延长",
+                  "value": {
+                    "model": "happywan",
+                    "input": {
+                      "prompt": "同时向前和向后延长视频1，开头补进屋的镜头，结尾补离开的镜头。",
+                      "media": [
+                        {
+                          "type": "reference_video",
+                          "url": "https://cdn.example/motion.mp4"
+                        }
+                      ]
+                    },
+                    "parameters": {
+                      "reference_task_type": "extend",
+                      "resolution": "720P",
+                      "duration": 9,
+                      "ratio": "adaptive"
+                    }
+                  }
+                },
+                "mixStd": {
+                  "summary": "Animate Mix 换人标准版",
+                  "value": {
+                    "model": "wan2.2-animate-mix",
+                    "input": {
+                      "image_url": "https://cdn.example/actor.png",
+                      "video_url": "https://cdn.example/motion.mp4",
+                      "watermark": false
+                    },
+                    "parameters": {
+                      "mode": "wan-std",
+                      "check_image": true
+                    }
+                  }
+                },
+                "mixPro": {
+                  "summary": "Animate Mix 换人专业版",
+                  "value": {
+                    "model": "wan2.2-animate-mix",
+                    "input": {
+                      "image_url": "https://cdn.example/actor.png",
+                      "video_url": "https://cdn.example/motion.mp4",
+                      "watermark": false
+                    },
+                    "parameters": {
+                      "mode": "wan-pro",
+                      "check_image": true
+                    }
+                  }
+                }
+              }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -595,76 +1105,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "description": "视频 ID"
-                    },
-                    "object": {
-                      "type": "string",
-                      "description": "对象类型"
-                    },
-                    "model": {
-                      "type": "string",
-                      "description": "使用的模型"
-                    },
-                    "status": {
-                      "type": "string",
-                      "description": "任务状态"
-                    },
-                    "progress": {
-                      "type": "integer",
-                      "description": "进度百分比"
-                    },
-                    "created_at": {
-                      "type": "integer",
-                      "description": "创建时间戳"
-                    },
-                    "seconds": {
-                      "type": "string",
-                      "description": "视频时长"
-                    },
-                    "completed_at": {
-                      "type": "integer",
-                      "description": "完成时间戳"
-                    },
-                    "expires_at": {
-                      "type": "integer",
-                      "description": "过期时间戳"
-                    },
-                    "size": {
-                      "type": "string",
-                      "description": "视频尺寸"
-                    },
-                    "error": {
-                      "$ref": "#/components/schemas/OpenAIVideoError"
-                    },
-                    "metadata": {
-                      "type": "object",
-                      "description": "额外元数据",
-                      "additionalProperties": true,
-                      "properties": {}
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "object",
-                    "model",
-                    "status",
-                    "progress",
-                    "created_at",
-                    "seconds"
-                  ]
+                  "$ref": "#/components/schemas/OpenAIVideo"
                 },
                 "example": {
-                  "id": "sora-2-123456",
+                  "id": "task_example",
                   "object": "video",
-                  "model": "sora-2",
+                  "model": "happywan",
                   "status": "queued",
                   "progress": 0,
-                  "created_at": 1764347090922,
-                  "seconds": "8"
+                  "created_at": 1797944400
                 }
               }
             },
@@ -691,9 +1140,9 @@
     },
     "/v1/videos/{task_id}": {
       "get": {
-        "summary": "获取视频任务状态 ",
+        "summary": "获取视频任务状态",
         "deprecated": false,
-        "description": "OpenAI 兼容的视频任务状态查询接口。\n\n返回视频任务的详细状态信息。\n",
+        "description": "用创建任务时的中转站模型令牌查询。queued 和 in_progress 时继续轮询，completed 后下载 GET /v1/videos/{task_id}/content，failed 时读取 error。",
         "operationId": "getVideo",
         "tags": [
           "视频生成/Sora兼容格式"
@@ -704,7 +1153,7 @@
             "in": "path",
             "description": "视频任务 ID",
             "required": true,
-            "example": "sora-2-123456",
+            "example": "task_example",
             "schema": {
               "type": "string"
             }
@@ -716,48 +1165,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "object": {
-                      "type": "string"
-                    },
-                    "model": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "type": "string"
-                    },
-                    "progress": {
-                      "type": "integer"
-                    },
-                    "created_at": {
-                      "type": "integer"
-                    },
-                    "seconds": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "object",
-                    "model",
-                    "status",
-                    "progress",
-                    "created_at",
-                    "seconds"
-                  ]
+                  "$ref": "#/components/schemas/OpenAIVideo"
                 },
                 "example": {
-                  "id": "sora-2-123456",
+                  "id": "task_example",
                   "object": "video",
-                  "model": "sora-2",
-                  "status": "queued",
-                  "progress": 0,
-                  "created_at": 1764347090922,
-                  "seconds": "8"
+                  "model": "happywan",
+                  "status": "completed",
+                  "progress": 100,
+                  "created_at": 1797944400,
+                  "completed_at": 1797944490,
+                  "seconds": "4.8",
+                  "size": "720p"
                 }
               }
             },
@@ -797,7 +1216,7 @@
             "in": "path",
             "description": "视频任务 ID",
             "required": true,
-            "example": "video-abc123",
+            "example": "task_example",
             "schema": {
               "type": "string"
             }
@@ -4765,7 +5184,7 @@
           },
           "seconds": {
             "type": "string",
-            "description": "视频时长"
+            "description": "输出视频时长，单位为秒，可能是小数字符串。任务创建和轮询时可能缺省"
           },
           "size": {
             "type": "string",
@@ -4783,8 +5202,20 @@
             "description": "额外元数据",
             "additionalProperties": true,
             "properties": {}
+          },
+          "last_frame_url": {
+            "type": "string",
+            "description": "HappyWan 开启 return_last_frame 且上游返回尾帧时提供。相对中转站根地址，带同一令牌下载"
           }
-        }
+        },
+        "required": [
+          "id",
+          "object",
+          "model",
+          "status",
+          "progress",
+          "created_at"
+        ]
       },
       "OpenAIVideoError": {
         "type": "object",
