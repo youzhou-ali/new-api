@@ -1,13 +1,24 @@
 package router
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -148,4 +159,231 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise the Cube multipart request, async settlement, public response
+// and authenticated download without contacting either Bailian or its CDN.
+func TestBailianVideoRelay(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}, &model.Log{}))
+	service.InitHttpClient()
+	plugin, ok := jsplugin.DefaultRegistry.Get("alibaba")
+	require.True(t, ok)
+	engine, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{plugin}, productionPluginRouteHandlers)
+	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+	user := model.User{Username: "bailian", Group: "default", Status: common.UserStatusEnabled, Quota: 30_000_000}
+	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "videoclient", UnlimitedQuota: true, ExpiredTime: -1}
+	require.NoError(t, model.DB.Create(&token).Error)
+	base := "https://workspace.cn-beijing.maas.aliyuncs.com"
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "bailian", Key: "workspace-key",
+		BaseURL: &base, Group: "default", Models: "happywan,wan2.2-animate-mix"}
+	ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "alibaba"})
+	require.NoError(t, ch.Insert())
+	previous, limit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	constant.TaskQueryLimit = 10
+	t.Cleanup(func() {
+		service.GetTaskAdaptorFunc, constant.TaskQueryLimit = previous, limit
+	})
+
+	const happyPath = "/api/v1/services/aigc/video-generation/video-synthesis"
+	const mixPath = "/api/v1/services/aigc/image2video/video-synthesis"
+	upstream := happyPath
+	var expected, result string
+	const cdn = "https://93.184.216.34/video.mp4"
+	const frameURL = "https://93.184.216.34/frame.jpg?signature=private"
+	transport := speakerTransport(func(r *http.Request) (*http.Response, error) {
+		mime, payload := "application/json", ""
+		switch r.URL.String() {
+		case base + upstream:
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "Bearer workspace-key", r.Header.Get("Authorization"))
+			assert.Equal(t, "enable", r.Header.Get("X-DashScope-Async"))
+			if strings.Contains(expected, "oss://") {
+				assert.Equal(t, "enable", r.Header.Get("X-DashScope-OssResourceResolve"))
+			} else {
+				assert.Empty(t, r.Header.Get("X-DashScope-OssResourceResolve"))
+			}
+			raw, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.JSONEq(t, expected, string(raw))
+			payload = `{"output":{"task_status":"PENDING","task_id":"private-id"}}`
+		case base + "/api/v1/tasks/private-id":
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "Bearer workspace-key", r.Header.Get("Authorization"))
+			payload = result
+		case frameURL:
+			assert.Empty(t, r.Header.Get("Authorization"))
+			mime, payload = "image/jpeg", "jpeg-bytes"
+		case cdn:
+			assert.Empty(t, r.Header.Get("Authorization"))
+			mime, payload = "video/mp4", "mp4-bytes"
+		default:
+			return nil, fmt.Errorf("unexpected request %s", r.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+	})
+	for _, client := range []*http.Client{service.GetHttpClient(), service.GetSSRFProtectedHTTPClient()} {
+		original := client.Transport
+		client.Transport = transport
+		t.Cleanup(func() { client.Transport = original })
+	}
+	send := func(req *http.Request) string {
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+		assert.NotContains(t, out.Body.String(), "private-id")
+		if strings.HasPrefix(req.URL.Path, "/v1/videos") {
+			assert.NotContains(t, out.Body.String(), cdn)
+			assert.NotContains(t, out.Body.String(), frameURL)
+		}
+		return out.Body.String()
+	}
+	submit := func(req *http.Request) string {
+		var created struct{ ID string }
+		require.NoError(t, common.Unmarshal([]byte(send(req)), &created))
+		require.NotEmpty(t, created.ID)
+		return "/v1/videos/" + created.ID
+	}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	for name, value := range map[string]string{
+		"model": "happywan", "prompt": "sunrise", "size": "720p",
+		"metadata_json": `{"duration":4,"return_last_frame":true,"generate_audio":false,"ratio":"9:16","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}]}`,
+	} {
+		require.NoError(t, writer.WriteField(name, value))
+	}
+	part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="input_reference.png"`}, "Content-Type": {"image/png"}})
+	require.NoError(t, err)
+	_, err = part.Write([]byte("a"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	expected = `{"model":"happywan","input":{"prompt":"sunrise","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"ratio":"9:16","duration":4,"return_last_frame":true,"audio":false,"resolution":"720P"}}`
+	path := submit(req)
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q,"last_frame_url":%q},"usage":{"SR":720,"input_video_duration":0,"output_video_duration":3.5,"duration":3.5}}`, cdn, frameURL)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	var video struct {
+		Status, Seconds, Size string
+		LastFrameURL          string `json:"last_frame_url"`
+	}
+	require.NoError(t, common.Unmarshal([]byte(send(httptest.NewRequest(http.MethodGet, path, nil))), &video))
+	require.Equal(t, "completed", video.Status)
+	assert.Equal(t, "3.5", video.Seconds)
+	assert.Equal(t, "720p", video.Size)
+	taskID := strings.TrimPrefix(path, "/v1/videos/")
+	require.Equal(t, "/v1/tasks/"+taskID+"/artifacts/last_frame/content", video.LastFrameURL)
+	assert.Equal(t, "jpeg-bytes", send(httptest.NewRequest(http.MethodGet, video.LastFrameURL, nil)))
+	assert.JSONEq(t, strings.ReplaceAll(result, "private-id", taskID), send(httptest.NewRequest(http.MethodGet, "/ali/api/v1/tasks/"+taskID, nil)))
+	assert.Equal(t, "mp4-bytes", send(httptest.NewRequest(http.MethodGet, path+"/content", nil)))
+	balance := func() int {
+		t.Helper()
+		var current model.User
+		require.NoError(t, model.DB.First(&current, user.Id).Error)
+		return current.Quota
+	}
+	quota := func(cny float64) int { return common.QuotaRound(cny / 7.3 * common.QuotaPerUnit) }
+	assert.Equal(t, quota(3.5*0.60), user.Quota-balance())
+
+	for _, duration := range []int{45, -1} {
+		before := balance()
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(`{"model":"happywan","prompt":"x","seconds":5,"duration":%d}`, duration)))
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		assert.Equal(t, http.StatusBadRequest, out.Code, out.Body.String())
+		assert.Equal(t, before, balance())
+	}
+	before := balance()
+	expected = `{"model":"happywan","input":{"prompt":"x"},"parameters":{"duration":5,"resolution":"480P","ratio":"adaptive"}}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"happywan","prompt":"x","metadata":{"duration":5,"resolution":"480P"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	path = submit(req)
+	assert.Equal(t, quota(5*0.30), before-balance())
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":480,"duration":5}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.NotContains(t, send(httptest.NewRequest(http.MethodGet, path, nil)), "last_frame_url")
+	assert.Equal(t, quota(5*0.30), before-balance())
+
+	// The native endpoints retain the vendor JSON, including new options, false
+	// flags, and omitted defaults. The gateway owns both the API key and task ID.
+	createNative := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/ali"+upstream, strings.NewReader(expected))
+		req.Header.Set("Content-Type", "application/json")
+		var created struct {
+			Output struct {
+				TaskID string `json:"task_id"`
+			}
+		}
+		require.NoError(t, common.Unmarshal([]byte(send(req)), &created))
+		require.NotEmpty(t, created.Output.TaskID)
+		return created.Output.TaskID
+	}
+	before = balance()
+	for endpoint, bad := range map[string]string{
+		happyPath: `{"model":"happywan","input":{"prompt":"x"},"parameters":{"duration":46}}`,
+		mixPath:   `{"model":"wan2.2-animate-mix","input":{"image_url":"https://cdn.example/a.png","video_url":"https://cdn.example/v.mp4"},"parameters":{"mode":"invalid"}}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/ali"+endpoint, strings.NewReader(bad))
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		assert.Equal(t, http.StatusBadRequest, out.Code, out.Body.String())
+		assert.Equal(t, before, balance())
+	}
+
+	expected = `{"model":"happywan","input":{"prompt":"  edit  ","media":[{"type":"reference_video","url":"oss://dashscope-instant/clip.mp4"},{"type":"reference_image","url":"https://cdn.example/actor.png"}]},"parameters":{"reference_task_type":"edit","duration":-1,"resolution":"720P","audio":false,"future_option":{"seed":0}}}`
+	id := createNative()
+	assert.Equal(t, quota(90*0.60), before-balance())
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":720,"input_video_duration":5,"output_video_duration":4.8,"duration":9.8}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.JSONEq(t, strings.ReplaceAll(result, "private-id", id), send(httptest.NewRequest(http.MethodGet, "/ali/api/v1/tasks/"+id, nil)))
+	assert.Equal(t, quota(9.8*0.60), before-balance())
+	var edit struct{ Seconds string }
+	require.NoError(t, common.Unmarshal([]byte(send(httptest.NewRequest(http.MethodGet, "/v1/videos/"+id, nil))), &edit))
+	assert.Equal(t, "4.8", edit.Seconds)
+
+	before = balance()
+	expected = `{"model":"happywan","input":{"prompt":"x","media":[{"type":"reference_video","url":"https://cdn.example/clip.mp4"}]}}`
+	createNative()
+	assert.Equal(t, quota(90*1.20), before-balance())
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":1080,"input_video_duration":45.03,"output_video_duration":5,"duration":50.03}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.Equal(t, quota(50.03*1.20), before-balance())
+
+	upstream = mixPath
+	for _, mode := range []struct {
+		request, reported string
+		price             float64
+	}{{"wan-std", "standard", 0.60}, {"wan-pro", "pro", 0.90}} {
+		before = balance()
+		expected = fmt.Sprintf(`{"model":"wan2.2-animate-mix","input":{"image_url":"https://cdn.example/actor.png","video_url":"https://cdn.example/clip.mp4","watermark":false},"parameters":{"mode":%q,"check_image":false,"future_option":0}}`, mode.request)
+		id = createNative()
+		assert.Equal(t, quota(30*mode.price), before-balance())
+		result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","results":{"video_url":%q}},"usage":{"video_duration":5.2,"video_ratio":%q}}`, cdn, mode.reported)
+		service.RunTaskPollingOnce(t.Context(), nil)
+		assert.JSONEq(t, strings.ReplaceAll(result, "private-id", id), send(httptest.NewRequest(http.MethodGet, "/ali/api/v1/tasks/"+id, nil)))
+		assert.Equal(t, quota(5.2*mode.price), before-balance())
+		assert.Equal(t, "mp4-bytes", send(httptest.NewRequest(http.MethodGet, "/v1/videos/"+id+"/content", nil)))
+	}
+
+	before = balance()
+	req = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(expected))
+	req.Header.Set("Content-Type", "application/json")
+	path = submit(req)
+	assert.Equal(t, quota(30*0.90), before-balance())
+	result = `{"output":{"task_id":"private-id","task_status":"FAILED","code":"InvalidParameter","message":"invalid input"}}`
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.Contains(t, send(httptest.NewRequest(http.MethodGet, path, nil)), "failed")
+	assert.Equal(t, before, balance())
 }

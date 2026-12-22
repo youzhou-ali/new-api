@@ -23,6 +23,14 @@ var builtinBillingExpr = map[string]string{
 		`u("mode") == "dubbing_video" ? tier("dubbing_video", u("seconds") * 0.0091324200913242) : ` +
 		`u("mode") == "separate_audio" ? tier("separate_audio", u("seconds") * 0.0007990867579908675) : ` +
 		`tier("generate_audio", u("seconds") * 0.00228310502283105)`,
+	// https://help.aliyun.com/zh/model-studio/model-pricing (Beijing, CNY 7.30 per USD).
+	// HappyWan: CNY 0.30/0.60/1.20 per second of input and output at the output resolution.
+	"happywan": `u("resolution") == "480P" ? tier("480P", u("seconds") * 0.0410958904109589) : ` +
+		`u("resolution") == "720P" ? tier("720P", u("seconds") * 0.0821917808219178) : ` +
+		`tier("1080P", u("seconds") * 0.164383561643836)`,
+	// Animate Mix: CNY 0.60/0.90 per output second for standard/professional.
+	"wan2.2-animate-mix": `u("mode") == "wan-pro" ? tier("wan-pro", u("seconds") * 0.123287671232877) : ` +
+		`tier("wan-std", u("seconds") * 0.0821917808219178)`,
 	// https://developers.openai.com/api/docs/pricing (Standard, 2026-09-09).
 	// The Images API reports image output in output_tokens, normalized to c.
 	"gpt-image-2":            `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,
