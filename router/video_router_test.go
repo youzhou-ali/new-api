@@ -172,6 +172,7 @@ func TestBailianVideoRelay(t *testing.T) {
 	require.True(t, ok)
 	engine, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{plugin}, productionPluginRouteHandlers)
 	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
 	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
 	user := model.User{Username: "bailian", Group: "default", Status: common.UserStatusEnabled, Quota: 30_000_000}
 	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
@@ -195,6 +196,7 @@ func TestBailianVideoRelay(t *testing.T) {
 	upstream := happyPath
 	var expected, result string
 	const cdn = "https://93.184.216.34/video.mp4"
+	const frameURL = "https://93.184.216.34/frame.jpg?signature=private"
 	transport := speakerTransport(func(r *http.Request) (*http.Response, error) {
 		mime, payload := "application/json", ""
 		switch r.URL.String() {
@@ -215,6 +217,9 @@ func TestBailianVideoRelay(t *testing.T) {
 			assert.Equal(t, http.MethodGet, r.Method)
 			assert.Equal(t, "Bearer workspace-key", r.Header.Get("Authorization"))
 			payload = result
+		case frameURL:
+			assert.Empty(t, r.Header.Get("Authorization"))
+			mime, payload = "image/jpeg", "jpeg-bytes"
 		case cdn:
 			assert.Empty(t, r.Header.Get("Authorization"))
 			mime, payload = "video/mp4", "mp4-bytes"
@@ -236,6 +241,7 @@ func TestBailianVideoRelay(t *testing.T) {
 		assert.NotContains(t, out.Body.String(), "private-id")
 		if strings.HasPrefix(req.URL.Path, "/v1/videos") {
 			assert.NotContains(t, out.Body.String(), cdn)
+			assert.NotContains(t, out.Body.String(), frameURL)
 		}
 		return out.Body.String()
 	}
@@ -248,8 +254,8 @@ func TestBailianVideoRelay(t *testing.T) {
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
 	for name, value := range map[string]string{
-		"model": "happywan", "prompt": "sunrise", "size": "720p", "seconds": "4",
-		"metadata_json": `{"generate_audio":false,"ratio":"9:16","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}]}`,
+		"model": "happywan", "prompt": "sunrise", "size": "720p",
+		"metadata_json": `{"duration":4,"return_last_frame":true,"generate_audio":false,"ratio":"9:16","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}]}`,
 	} {
 		require.NoError(t, writer.WriteField(name, value))
 	}
@@ -260,15 +266,22 @@ func TestBailianVideoRelay(t *testing.T) {
 	require.NoError(t, writer.Close())
 	req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	expected = `{"model":"happywan","input":{"prompt":"sunrise","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"ratio":"9:16","duration":4,"audio":false,"resolution":"720P"}}`
+	expected = `{"model":"happywan","input":{"prompt":"sunrise","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"ratio":"9:16","duration":4,"return_last_frame":true,"audio":false,"resolution":"720P"}}`
 	path := submit(req)
-	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":720,"input_video_duration":0,"output_video_duration":3.5,"duration":3.5}}`, cdn)
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q,"last_frame_url":%q},"usage":{"SR":720,"input_video_duration":0,"output_video_duration":3.5,"duration":3.5}}`, cdn, frameURL)
 	service.RunTaskPollingOnce(t.Context(), nil)
-	var video struct{ Status, Seconds, Size string }
+	var video struct {
+		Status, Seconds, Size string
+		LastFrameURL          string `json:"last_frame_url"`
+	}
 	require.NoError(t, common.Unmarshal([]byte(send(httptest.NewRequest(http.MethodGet, path, nil))), &video))
 	require.Equal(t, "completed", video.Status)
 	assert.Equal(t, "3.5", video.Seconds)
 	assert.Equal(t, "720p", video.Size)
+	taskID := strings.TrimPrefix(path, "/v1/videos/")
+	require.Equal(t, "/v1/tasks/"+taskID+"/artifacts/last_frame/content", video.LastFrameURL)
+	assert.Equal(t, "jpeg-bytes", send(httptest.NewRequest(http.MethodGet, video.LastFrameURL, nil)))
+	assert.JSONEq(t, strings.ReplaceAll(result, "private-id", taskID), send(httptest.NewRequest(http.MethodGet, "/ali/api/v1/tasks/"+taskID, nil)))
 	assert.Equal(t, "mp4-bytes", send(httptest.NewRequest(http.MethodGet, path+"/content", nil)))
 	balance := func() int {
 		t.Helper()
@@ -278,6 +291,27 @@ func TestBailianVideoRelay(t *testing.T) {
 	}
 	quota := func(cny float64) int { return common.QuotaRound(cny / 7.3 * common.QuotaPerUnit) }
 	assert.Equal(t, quota(3.5*0.60), user.Quota-balance())
+
+	for _, duration := range []int{45, -1} {
+		before := balance()
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(`{"model":"happywan","prompt":"x","seconds":5,"duration":%d}`, duration)))
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		assert.Equal(t, http.StatusBadRequest, out.Code, out.Body.String())
+		assert.Equal(t, before, balance())
+	}
+	before := balance()
+	expected = `{"model":"happywan","input":{"prompt":"x"},"parameters":{"duration":5,"resolution":"480P","ratio":"adaptive"}}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"happywan","prompt":"x","metadata":{"duration":5,"resolution":"480P"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	path = submit(req)
+	assert.Equal(t, quota(5*0.30), before-balance())
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":480,"duration":5}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.NotContains(t, send(httptest.NewRequest(http.MethodGet, path, nil)), "last_frame_url")
+	assert.Equal(t, quota(5*0.30), before-balance())
 
 	// The native endpoints retain the vendor JSON, including new options, false
 	// flags, and omitted defaults. The gateway owns both the API key and task ID.
@@ -294,7 +328,7 @@ func TestBailianVideoRelay(t *testing.T) {
 		require.NotEmpty(t, created.Output.TaskID)
 		return created.Output.TaskID
 	}
-	before := balance()
+	before = balance()
 	for endpoint, bad := range map[string]string{
 		happyPath: `{"model":"happywan","input":{"prompt":"x"},"parameters":{"duration":46}}`,
 		mixPath:   `{"model":"wan2.2-animate-mix","input":{"image_url":"https://cdn.example/a.png","video_url":"https://cdn.example/v.mp4"},"parameters":{"mode":"invalid"}}`,
@@ -318,6 +352,14 @@ func TestBailianVideoRelay(t *testing.T) {
 	var edit struct{ Seconds string }
 	require.NoError(t, common.Unmarshal([]byte(send(httptest.NewRequest(http.MethodGet, "/v1/videos/"+id, nil))), &edit))
 	assert.Equal(t, "4.8", edit.Seconds)
+
+	before = balance()
+	expected = `{"model":"happywan","input":{"prompt":"x","media":[{"type":"reference_video","url":"https://cdn.example/clip.mp4"}]}}`
+	createNative()
+	assert.Equal(t, quota(90*1.20), before-balance())
+	result = fmt.Sprintf(`{"output":{"task_id":"private-id","task_status":"SUCCEEDED","video_url":%q},"usage":{"SR":1080,"input_video_duration":45.03,"output_video_duration":5,"duration":50.03}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.Equal(t, quota(50.03*1.20), before-balance())
 
 	upstream = mixPath
 	for _, mode := range []struct {

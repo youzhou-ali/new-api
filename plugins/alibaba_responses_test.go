@@ -612,6 +612,22 @@ func TestAlibabaHappyWan(t *testing.T) {
 	assert.Equal(t, map[string]any{"duration": float64(-1), "resolution": "1080P", "ratio": "adaptive"}, body["parameters"])
 	assert.Equal(t, map[string]any{"seconds": float64(45), "resolution": "1080P"}, facts)
 
+	for name, req := range map[string]map[string]any{
+		"metadata duration":                         {"metadata": map[string]any{"duration": 5, "resolution": "480P"}},
+		"matching top-level fields take precedence": {"seconds": "5", "duration": 5, "metadata": map[string]any{"duration": 12}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req["prompt"] = "a cat"
+			value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": "alias", "upstreamModel": "happywan", "body": map[string]any{"kind": "json", "value": req},
+			})
+			require.NoError(t, err)
+			body, facts, _ := submitAlibabaRequest(t, plugin, "happywan", alibabaObject(t, value)["requestBody"].(map[string]any))
+			assert.Equal(t, float64(5), body["parameters"].(map[string]any)["duration"])
+			assert.Equal(t, float64(5), facts["seconds"])
+		})
+	}
+
 	video := map[string]any{"type": "reference_video", "url": "https://cdn.example/clip.mp4"}
 	frame := map[string]any{"type": "first_frame", "url": "https://cdn.example/frame.png"}
 	t.Run("reference images and audio keep order without a video charge", func(t *testing.T) {
@@ -651,6 +667,7 @@ func TestAlibabaHappyWan(t *testing.T) {
 		assert.Equal(t, map[string]any{"seconds": float64(90), "resolution": "720P"}, facts)
 	})
 	for name, request := range map[string]map[string]any{
+		"invalid metadata length": {"metadata": map[string]any{"duration": 46}},
 		"invalid native length":   {"input": map[string]any{"prompt": "cat"}, "parameters": map[string]any{"duration": 1e30}},
 		"standard 4K":             {"size": "4k"},
 		"custom duration edit":    {"reference_task_type": "edit", "seconds": 5, "media": []any{video}},
@@ -671,7 +688,7 @@ func TestAlibabaHappyWan(t *testing.T) {
 func TestAlibabaAnimateMix(t *testing.T) {
 	plugin := newAlibabaPlugin(t)
 	input := map[string]any{"image_url": "https://cdn.example/actor.png", "video_url": "https://cdn.example/clip.mp4", "watermark": false}
-	t.Run("Cube reference image and video with omitted flags", func(t *testing.T) {
+	t.Run("reference image and video URLs with omitted flags", func(t *testing.T) {
 		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
 			"model": "wan2.2-animate-mix", "body": map[string]any{"kind": "multipart", "fields": map[string][]string{
 				"prompt": {"unused"}, "seconds": {"5"}, "size": {"720p"},
@@ -808,7 +825,12 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		{"Mix retains reserved mode", "wan2.2-animate-mix", map[string]any{"video_duration": 5.2, "video_ratio": "unknown"}, map[string]any{"seconds": 5.2}},
 		{"Mix bad duration", "wan2.2-animate-mix", map[string]any{"video_duration": 31}, nil},
 		{"Mix missing usage", "wan2.2-animate-mix", map[string]any{}, nil},
-		{"HappyWan ignores out-of-range stats", "happywan", map[string]any{"duration": 5, "input_video_duration": -3, "output_video_duration": 50}, nil},
+		{"HappyWan input frame rounding", "happywan", map[string]any{"duration": 50.03, "input_video_duration": 45.03, "output_video_duration": 5, "SR": 1080}, map[string]any{"seconds": 50.03, "resolution": "1080P"}},
+		{"HappyWan output frame rounding", "happywan", map[string]any{"input_video_duration": 5, "output_video_duration": 45.04}, map[string]any{"seconds": 50.04}},
+		{"HappyWan partial frame rounding", "happywan", map[string]any{"duration": 50.03, "output_video_duration": 5}, map[string]any{"seconds": 50.03}},
+		{"HappyWan negative input", "happywan", map[string]any{"duration": 5, "input_video_duration": -3, "output_video_duration": 5}, nil},
+		{"HappyWan excessive output", "happywan", map[string]any{"input_video_duration": 5, "output_video_duration": 50}, nil},
+		{"HappyWan invalid total", "happywan", map[string]any{"duration": "bad", "SR": 720}, nil},
 		{"digital human fractional duration", "wan2.2-s2v", map[string]any{"duration": 18.13, "SR": 480}, map[string]any{"seconds": 18.13, "resolution": "480P"}},
 		{"Wan3 input plus output", "wan3.0-video", map[string]any{"input_video_duration": 4.25, "output_video_duration": 6.5, "duration": 6.5, "SR": 720}, map[string]any{"seconds": 10.75, "resolution": "720P"}},
 		{"Wan3 without reference video", "wan3.0-video-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 8, "SR": 1080}, map[string]any{"seconds": float64(8), "resolution": "1080P"}},

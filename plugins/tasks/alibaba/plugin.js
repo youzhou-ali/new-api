@@ -725,8 +725,11 @@ function objectValue(value, name) {
 
 // Keep the smart duration sentinel out of numeric usage fields. Submission
 // restores -1 and reserves the model's maximum duration.
-function normalizeRequest(value) {
+function normalizeRequest(value, upstreamModel) {
   const req = Object.assign({}, value);
+  // Check both fields before converting -1 to the smart-duration flag.
+  if (modelKey(upstreamModel || req.model) === "happywan" && req.duration != null && req.seconds != null && Number(req.duration) !== Number(req.seconds))
+    throw new Error("seconds and duration must match");
   const metadata = objectValue(req.metadata, "metadata");
   const parameters = Object.assign({}, objectValue(metadata.parameters, "metadata.parameters"));
   if (req.metadata !== undefined) {
@@ -885,7 +888,7 @@ function happyWanInput(ctx, profile, metadata, input, parameters) {
   if (req.prompt !== undefined && input.prompt === undefined) input.prompt = req.prompt;
   parameters.resolution = normalizeResolution(parameters.resolution ?? req.resolution ?? metadata.resolution ?? (size.resolution || profile.defaultResolution));
   parameters.ratio ??= req.ratio ?? metadata.ratio ?? size.ratio ?? "adaptive";
-  const duration = parameters.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds ?? -1));
+  const duration = parameters.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds ?? metadata.duration ?? -1));
   parameters.duration = typeof duration === "string" ? Number(duration) : duration;
   for (const key of ["audio", "watermark", "return_last_frame", "dynamic_range", "reference_task_type", "output_format"]) {
     const value = req[key] ?? metadata[key];
@@ -1310,13 +1313,18 @@ export function extractUsageOnComplete(task, taskResult, body) {
     // incomplete, use the total only when it agrees with the known part.
     const input = usage.input_video_duration;
     const output = usage.output_video_duration;
-    const max = profile.maxDuration;
-    if (input != null && (!Number.isFinite(input) || input < 0 || input > max)) return {};
-    if (output != null && (!Number.isFinite(output) || output <= 0 || output > max)) return {};
+    // Allow one frame at HappyWan's default 24 fps for rounding on each
+    // side. This tolerance only applies to usage, never to requested time.
+    const max = profile.maxDuration + 1 / 24;
+    if (input != null && (!Number.isFinite(input) || input < 0 || input > max)) throw new Error("invalid HappyWan input duration");
+    if (output != null && (!Number.isFinite(output) || output <= 0 || output > max)) throw new Error("invalid HappyWan output duration");
     const seconds = input != null && output != null ? input + output : usage.duration;
     const minSeconds = (input ?? 0) + (output ?? 0);
     const maxSeconds = (input ?? max) + (output ?? max);
-    if (Number.isFinite(seconds) && seconds > 0 && seconds >= minSeconds && seconds <= maxSeconds) facts.seconds = seconds;
+    if (seconds != null) {
+      if (!Number.isFinite(seconds) || seconds <= 0 || seconds < minSeconds || seconds > maxSeconds) throw new Error("invalid HappyWan total duration");
+      facts.seconds = seconds;
+    }
     const resolution = normalizeResolution(usage.SR);
     if (profile.resolutions.includes(resolution)) facts.resolution = resolution;
     return facts;
@@ -1393,6 +1401,11 @@ function videoURL(body) {
   return trimmed(output.video_url) || trimmed((output.results || {}).video_url);
 }
 
+function lastFrameURL(body) {
+  const url = trimmed(body?.output?.last_frame_url);
+  return /^https?:\/\/\S+$/i.test(url) ? url : "";
+}
+
 export function listArtifacts(task) {
   if (task.status !== "SUCCESS") return [];
   const body = artifactData(task);
@@ -1403,12 +1416,16 @@ export function listArtifacts(task) {
     return images.map(function (_, index) {
       return { key: "image-" + (index + 1), type: "image" };
     });
-  return videoURL(body) ? [{ key: "video", type: "video" }] : [];
+  if (!videoURL(body)) return [];
+  const artifacts = [{ key: "video", type: "video" }];
+  if (lastFrameURL(body)) artifacts.push({ key: "last_frame", type: "image", mimeType: "image/jpeg" });
+  return artifacts;
 }
 
 export function buildContentRequest(ctx) {
   let url;
   if (ctx.artifactKey === "video") url = videoURL(artifactData(ctx));
+  else if (ctx.artifactKey === "last_frame") url = lastFrameURL(artifactData(ctx));
   else {
     const images = imageContent(artifactData(ctx)).filter(function (part) {
       return part.image;
@@ -1535,7 +1552,7 @@ export const protocols = {
         // The model may be a mapped alias; final validation runs after channel selection.
         return { kind: "submit", model: model, action: firstImage(requestBody) ? "image_to_image" : "text_to_image", requestBody: requestBody };
       }
-      requestBody = normalizeRequest(requestBody);
+      requestBody = normalizeRequest(requestBody, ctx.upstreamModel);
       const action = videoAction(requestBody);
       const profile = WAN_MODELS[modelKey(ctx.upstreamModel || model)];
       const nativeInput = objectValue((requestBody.metadata || {}).input, "metadata.input");
@@ -1732,7 +1749,7 @@ export const protocols = {
       } else throw new Error("JSON or multipart body required");
       if (!req || typeof req !== "object" || Array.isArray(req)) throw new Error("request body must be an object");
       if (req.images !== undefined && !Array.isArray(req.images)) throw new Error("images must be an array");
-      const requestBody = normalizeRequest(Object.assign({}, req, { model: ctx.model }));
+      const requestBody = normalizeRequest(Object.assign({}, req, { model: ctx.model }), ctx.upstreamModel);
       return {
         kind: "submit",
         model: ctx.model,
@@ -1760,6 +1777,8 @@ export const protocols = {
         created_at: task.created_at,
         completed_at: task.updated_at,
       };
+      if (output.status === "completed" && videoURL(data) && lastFrameURL(data))
+        output.last_frame_url = "/v1/tasks/" + encodeURIComponent(task.task_id) + "/artifacts/last_frame/content";
       // The public task view has no channel/model properties. Use the
       // output-only duration from the vendor, never the combined duration.
       const usage = data.usage || {};

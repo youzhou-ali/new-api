@@ -120,11 +120,17 @@ Seedance 2.5 还可透传视频编辑和延长参数。编辑时指定 `omni_ref
 
 在中转站创建绑定 `alibaba` 任务插件的渠道，模型填 `happywan,wan2.2-animate-mix`。Base URL 填北京区业务空间专属域名 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com`，渠道密钥填该空间有这两个模型推理权限的百炼 API Key。[HappyWan 只支持业务空间专属域名](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)。
 
-客户端继续使用 PackAPI 密钥。下面的百炼 JSON 可以直接发给 `POST /v1/videos`，再按下节查询和下载。也可以发到各模型的原生创建路径，取响应中的 `output.task_id` 调用 `GET /ali/api/v1/tasks/{task_id}`。中转站保留原生参数和素材顺序，使用[百炼临时 URL](https://help.aliyun.com/zh/model-studio/get-temporary-file-url) 时会添加 `X-DashScope-OssResourceResolve: enable`。
+客户端继续使用 PackAPI 密钥。下面的百炼 JSON 可以直接发给 `POST /v1/videos`，再按下节查询和下载。也可以发到各模型的原生创建路径，取响应中的 `output.task_id` 调用 `GET /ali/api/v1/tasks/{task_id}`。中转站保留原生参数和素材顺序。
+
+只有 PackAPI 密钥时，使用百炼能访问的 HTTPS 素材链接。从百炼上传文件获取[临时 URL](https://help.aliyun.com/zh/model-studio/get-temporary-file-url) 需要百炼 API Key，上传和推理所用的 Key 必须属于同一阿里云主账号，且两次指定的模型必须一致。中转站会为临时 URL 添加 `X-DashScope-OssResourceResolve: enable`。
 
 ### HappyWan 视频编辑
 
 原生路径为 `POST /ali/api/v1/services/aigc/video-generation/video-synthesis`。编辑时用提示词说明如何使用角色图，`duration` 设为 `-1`，`ratio` 设为 `adaptive`。这两个值也是默认值。成片地址在 `output.video_url`。
+
+在 `/v1/videos` 使用顶层 `input` 时，时长和分辨率取自 `parameters.duration` 和 `parameters.resolution`。不要混用顶层 `seconds`、`size` 或 `metadata`，它们不会覆盖原生参数，省略原生参数会按智能时长和 1080P 预扣。使用前文的兼容写法时，顶层 `seconds` 和 `duration` 必须一致，两者都省略时可用 `metadata.duration`。
+
+需要尾帧时，在原生 `parameters` 或兼容写法的 `metadata` 中设 `return_last_frame: true`。任务完成且百炼返回尾帧后，`GET /v1/videos/{id}` 的 `last_frame_url` 是相对中转站根地址的下载路径，带相同的 PackAPI 密钥发起 GET 即可下载 JPEG。原生查询保留百炼的 `output.last_frame_url`。
 
 ```json
 {
@@ -162,6 +168,8 @@ Seedance 2.5 还可透传视频编辑和延长参数。编辑时指定 `omni_ref
 | --- | --- | --- | --- |
 | HappyWan | 480P 0.30 元、720P 0.60 元、1080P 1.20 元 | 指定输出时长或智能时长上限 45 秒，有参考视频再预扣 45 秒 | 按输出分辨率计输入与输出视频总时长。5 秒输入、4.8 秒输出的 720P 编辑共 5.88 元 |
 | Animate Mix | `wan-std` 0.60 元、`wan-pro` 0.90 元 | 输出上限 30 秒 | 仅按 `usage.video_duration` 计输出，5 秒分别为 3 元和 4.50 元 |
+
+HappyWan 的请求上限仍为 45 秒。结算时，中转站为输入和输出各留一帧（按默认 24 帧/秒计算）的取整误差，按百炼返回的小数秒计费。若时长为负、超出容差或总时长与已知分项矛盾，中转站记录用量异常并保留预扣。
 
 ## 轮询和下载
 
