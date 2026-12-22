@@ -3,6 +3,8 @@
 const WAN_MODELS = {
   "wan3.0-video": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
   "wan3.0-video-prime": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
+  happywan: { kind: "happywan", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 45 },
+  "wan2.2-animate-mix": { kind: "mix", maxDuration: 30 },
   "wan2.7-t2v": { kind: "t2v", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
   "wan2.7-i2v": { kind: "media", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
   "wan2.6-t2v": { kind: "size", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
@@ -160,18 +162,20 @@ const QWEN_IMAGE3_USAGE_SCHEMA = {
   },
 };
 
+// HappyWan and Wan3 bill input plus output. Other models bill output only.
+const VIDEO_SECONDS = {
+  type: "number",
+  unit: "second",
+  description: { en: "Video generation unit price", zh: "视频生成单价" },
+};
+
 // Wan video usage facts. The resolution options follow the model's
 // capability table so pricing lists only the tiers the model offers.
 function wanVideoUsageSchema(resolutions, audio) {
   const resolutionLabels = {};
   for (const resolution of resolutions) resolutionLabels[resolution] = { en: resolution, zh: resolution };
   const schema = {
-    // Billable seconds: output duration, or input + output for Wan3.
-    seconds: {
-      type: "number",
-      unit: "second",
-      description: { en: "Video generation unit price", zh: "视频生成单价" },
-    },
+    seconds: VIDEO_SECONDS,
     // Requested output video resolution.
     resolution: {
       enum: resolutions,
@@ -200,7 +204,21 @@ function wanVideoUsageProfiles() {
   const profiles = [];
   for (const model of Object.keys(WAN_MODELS).concat(WAN_VIDEO_SNAPSHOTS)) {
     const key = modelKey(model);
-    const resolutions = WAN_MODELS[key].resolutions;
+    const { kind, resolutions } = WAN_MODELS[key];
+    if (kind === "mix") {
+      profiles.push({
+        models: [model],
+        schema: {
+          seconds: VIDEO_SECONDS,
+          mode: {
+            enum: ["wan-std", "wan-pro"],
+            enumLabels: { "wan-std": { en: "Standard", zh: "标准" }, "wan-pro": { en: "Professional", zh: "专业" } },
+            description: { en: "Service mode", zh: "服务模式" },
+          },
+        },
+      });
+      continue;
+    }
     const audio = WAN_AUDIO_VIDEO_MODELS.includes(key);
     const shape = resolutions.join("/") + (audio ? "+audio" : "");
     let profile = profiles.find((entry) => entry.shape === shape);
@@ -219,16 +237,18 @@ export const meta = {
   name: "Alibaba Bailian",
   icon: "Bailian.Color",
   description: {
-    en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
-    zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
+    en: "Alibaba Cloud Bailian image and video generation (HappyWan, Wan, Qwen-Image, Z-Image)",
+    zh: "阿里云百炼图片与视频生成（HappyWan、万相、千问图像、Z-Image）",
   },
-  version: "1.4.2",
+  version: "1.5.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
   models: [
     "wan3.0-video",
     "wan3.0-video-prime",
+    "happywan",
+    "wan2.2-animate-mix",
     "wan2.7-t2v",
     "wan2.7-t2v-2026-04-25",
     "wan2.7-t2v-2026-06-12",
@@ -703,9 +723,8 @@ function objectValue(value, name) {
   return value;
 }
 
-// Decoders fold wan3.0's "-1 = smart duration" sentinel, wherever the client
-// put it, into one boolean marker; convert sends -1 upstream and extractUsage
-// reserves 30 seconds, the longest wan3.0 output, for it.
+// Keep the smart duration sentinel out of numeric usage fields. Submission
+// restores -1 and reserves the model's maximum duration.
 function normalizeRequest(value) {
   const req = Object.assign({}, value);
   const metadata = objectValue(req.metadata, "metadata");
@@ -765,12 +784,151 @@ function videoAction(req) {
   return "text_to_video";
 }
 
+// Cube sends the first frame as a file and the other references as typed
+// content. Native Bailian requests already have input.media.
+function happyWanMedia(ctx, input, metadata) {
+  const req = ctx.requestBody;
+  const media = [];
+  const files = ctx.files || [];
+  if (files.length) {
+    const file = files[0];
+    if (files.length !== 1 || file.field !== "input_reference") throw new Error("only one input_reference file is supported");
+    const mimeType = trimmed(file.mimeType).toLowerCase().split(/\s*;/, 1)[0];
+    if (!/^image\/(png|jpeg|webp)$/.test(mimeType)) throw new Error("input_reference must be a PNG, JPEG, or WebP image");
+    const maxBytes = 30 * 1024 * 1024;
+    if (file.size <= 0 || file.size > maxBytes) throw new Error("input_reference must be nonempty and at most 30 MB");
+    const upload = { __fileRef: file.ref, encoding: "dataUrl", mimeType, maxBytes };
+    media.push({ type: "first_frame", url: upload });
+  }
+  const first = input.first_frame_url || input.img_url || input.image_url;
+  const last = input.last_frame_url || secondImage(req);
+  if (first) media.push({ type: "first_frame", url: first });
+  if (last) media.push({ type: "last_frame", url: last });
+  if (input.audio_url) media.push({ type: "reference_audio", url: input.audio_url });
+  if (input.media !== undefined) {
+    if (!Array.isArray(input.media)) throw new Error("input.media must be an array");
+    for (const item of input.media) media.push(item);
+  }
+  return media.concat(referenceContent(req, metadata));
+}
+
+function referenceContent(req, metadata) {
+  const content = req.content ?? metadata.content ?? [];
+  if (!Array.isArray(content)) throw new Error("metadata.content must be an array");
+  return content.map((item) => {
+    const role = item && item.role;
+    const type = role === "reference_video" ? "video_url" : role === "reference_audio" ? "audio_url" : "image_url";
+    if (!item || item.type !== type || !item[type]) throw new Error("invalid content type or role");
+    return { type: role, url: item[type].url };
+  });
+}
+
+function validateHappyWan(input, parameters, profile) {
+  const media = input.media ?? [];
+  if (!Array.isArray(media)) throw new Error("input.media must be an array");
+  if (input.prompt != null && typeof input.prompt !== "string") throw new Error("HappyWan prompt must be a string");
+  if (!trimmed(input.prompt) && !media.length) throw new Error("HappyWan requires prompt or input.media");
+  const counts = {};
+  const limits = { first_frame: 1, last_frame: 1, reference_image: 50, reference_video: 10, reference_audio: 10 };
+  for (const item of media) {
+    const { type, url } = item || {};
+    if (typeof type !== "string" || !Object.prototype.hasOwnProperty.call(limits, type)) throw new Error("invalid HappyWan media type");
+    counts[type] = (counts[type] || 0) + 1;
+    if (counts[type] > limits[type]) throw new Error("too many input.media entries for " + type);
+    if (!url) throw new Error("HappyWan media URL is required");
+    if (type === "reference_video" && !mediaURL(url)) throw new Error("HappyWan requires a reference video URL");
+  }
+  if ((counts.first_frame || counts.last_frame) && (counts.reference_image || counts.reference_video || counts.reference_audio))
+    throw new Error("HappyWan frames and reference media cannot be combined");
+  const resolution = parameters.resolution ?? profile.defaultResolution;
+  if (!profile.resolutions.includes(resolution)) throw new Error("HappyWan resolution must be one of " + profile.resolutions.join(", "));
+  const duration = parameters.duration ?? -1;
+  if (duration !== -1 && (!Number.isInteger(duration) || duration < 2 || duration > profile.maxDuration))
+    throw new Error("HappyWan duration must be -1 or an integer between 2 and 45");
+  const ratio = parameters.ratio ?? "adaptive";
+  const mode = parameters.reference_task_type ?? "auto";
+  if (!["auto", "reference", "edit", "extend"].includes(mode)) throw new Error("invalid reference_task_type");
+  if (mode === "reference" && !(counts.reference_image || counts.reference_video || counts.reference_audio))
+    throw new Error("reference requires reference media");
+  if (mode === "edit" && (!counts.reference_video || ratio !== "adaptive" || duration !== -1))
+    throw new Error("edit requires a reference video, adaptive ratio and smart duration");
+  if (mode === "extend" && (!counts.reference_video || counts.reference_video !== media.length || ratio !== "adaptive"))
+    throw new Error("extend requires only reference videos and adaptive ratio");
+}
+
+function mediaURL(value) {
+  return typeof value === "string" && /^(https?:\/\/|oss:\/\/dashscope-instant\/)\S+$/i.test(value);
+}
+
+// The source clip controls the duration. Do not add prompt, resolution or
+// duration defaults from the text-to-video models.
+function animateMixInput(req, metadata, input, parameters) {
+  for (const item of referenceContent(req, metadata)) {
+    const key = item.type === "reference_image" ? "image_url" : item.type === "reference_video" ? "video_url" : "";
+    if (!key || input[key] !== undefined) throw new Error("Animate Mix requires one reference image and one reference video");
+    input[key] = item.url;
+  }
+  input.image_url ??= req.image_url ?? metadata.image_url ?? firstImage(req);
+  input.video_url ??= req.video_url ?? metadata.video_url;
+  parameters.mode ??= req.mode ?? metadata.mode;
+  const watermark = req.watermark ?? metadata.watermark;
+  const check = req.check_image ?? metadata.check_image;
+  if (watermark !== undefined) input.watermark ??= watermark;
+  if (check !== undefined) parameters.check_image ??= check;
+}
+
+function happyWanInput(ctx, profile, metadata, input, parameters) {
+  const req = ctx.requestBody;
+  const size = videoSize(req.size);
+  const media = happyWanMedia(ctx, { ...req, img_url: req.img_url || firstImage(req), ...input }, metadata);
+  if (media.length) input.media = media;
+  if (req.prompt !== undefined && input.prompt === undefined) input.prompt = req.prompt;
+  parameters.resolution = normalizeResolution(parameters.resolution ?? req.resolution ?? metadata.resolution ?? (size.resolution || profile.defaultResolution));
+  parameters.ratio ??= req.ratio ?? metadata.ratio ?? size.ratio ?? "adaptive";
+  const duration = parameters.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds ?? -1));
+  parameters.duration = typeof duration === "string" ? Number(duration) : duration;
+  for (const key of ["audio", "watermark", "return_last_frame", "dynamic_range", "reference_task_type", "output_format"]) {
+    const value = req[key] ?? metadata[key];
+    if (value !== undefined) parameters[key] ??= value;
+  }
+  const audio = req.generate_audio ?? metadata.generate_audio;
+  if (audio !== undefined) parameters.audio = audio;
+}
+
+// Keep native JSON intact on both endpoints, including omitted defaults.
+// Validate the exact input and parameters used for billing and submission.
+function referenceVideo(ctx, model, profile, metadata) {
+  const req = ctx.requestBody;
+  let body;
+  if (req.input !== undefined) {
+    body = { ...req, model };
+  } else {
+    const input = { ...objectValue(metadata.input, "metadata.input") };
+    const parameters = { ...objectValue(req.parameters ?? metadata.parameters, "parameters") };
+    if (profile.kind === "mix") animateMixInput(req, metadata, input, parameters);
+    else happyWanInput(ctx, profile, metadata, input, parameters);
+    body = { model, input, parameters };
+  }
+  const input = objectValue(body.input, "input");
+  const parameters = objectValue(body.parameters, "parameters");
+  if (profile.kind === "happywan") {
+    validateHappyWan(input, parameters, profile);
+    return body;
+  }
+  if (!mediaURL(input.image_url) || !mediaURL(input.video_url)) throw new Error("Animate Mix requires input.image_url and input.video_url");
+  if (!["wan-std", "wan-pro"].includes(parameters.mode)) throw new Error("Animate Mix requires parameters.mode wan-std or wan-pro");
+  if (input.watermark !== undefined && typeof input.watermark !== "boolean") throw new Error("input.watermark must be a boolean");
+  if (parameters.check_image !== undefined && typeof parameters.check_image !== "boolean") throw new Error("parameters.check_image must be a boolean");
+  return body;
+}
+
 function convert(ctx) {
   const req = ctx.requestBody;
   const upstreamModel = ctx.upstreamModel || req.model;
   const profile = modelProfile(upstreamModel);
   const metadata = objectValue(req.metadata, "metadata");
   if (metadata.model !== undefined && metadata.model !== upstreamModel) throw new Error("can't change model with metadata");
+  if (profile.kind === "happywan" || profile.kind === "mix") return referenceVideo(ctx, upstreamModel, profile, metadata);
   const input = {};
   for (const key of ["prompt", "negative_prompt", "img_url", "image_url", "first_frame_url", "last_frame_url", "audio_url", "template", "media"]) {
     if (req[key] !== undefined) input[key] = req[key];
@@ -993,11 +1151,16 @@ export function buildSubmitRequest(ctx) {
   }
   const body = convert(ctx);
   const kind = modelProfile(body.model).kind;
-  const service = kind === "frames" || kind === "speech" ? "image2video" : "video-generation";
+  const service = kind === "frames" || kind === "speech" || kind === "mix" ? "image2video" : "video-generation";
+  const headers = { Authorization: "Bearer " + ctx.apiKey, "Content-Type": "application/json", "X-DashScope-Async": "enable" };
+  if (kind === "happywan" || kind === "mix") {
+    const urls = kind === "mix" ? [body.input.image_url, body.input.video_url] : (body.input.media || []).map((item) => item.url);
+    if (urls.some((url) => typeof url === "string" && /^oss:\/\/dashscope-instant\//i.test(url))) headers["X-DashScope-OssResourceResolve"] = "enable";
+  }
   return {
     url: apiRoot(ctx) + "/api/v1/services/aigc/" + service + "/video-synthesis",
     method: "POST",
-    headers: { Authorization: "Bearer " + ctx.apiKey, "Content-Type": "application/json", "X-DashScope-Async": "enable" },
+    headers: headers,
     body: body,
     action: videoAction(body.input),
   };
@@ -1084,10 +1247,25 @@ export function extractUsage(ctx) {
     return estimate;
   }
   const body = convert(ctx);
-  const kind = modelProfile(body.model).kind;
+  const profile = modelProfile(body.model);
+  const kind = profile.kind;
+  if (kind === "mix") {
+    // The remote source clip determines output length. Client duration hints are not authoritative.
+    if (ctx.usagePurpose === "billing_ratios") return null;
+    return { seconds: profile.maxDuration, mode: body.parameters.mode };
+  }
   const hasVideo = (body.input.media || []).some(function (media) {
     return media.type === "reference_video";
   });
+  if (kind === "happywan") {
+    if (ctx.usagePurpose === "billing_ratios") return null;
+    const parameters = body.parameters || {};
+    const duration = parameters.duration ?? -1;
+    return {
+      seconds: (duration === -1 ? profile.maxDuration : duration) + (hasVideo ? profile.maxDuration : 0),
+      resolution: parameters.resolution ?? profile.defaultResolution,
+    };
+  }
   let seconds = body.parameters.duration;
   if (kind === "speech") seconds = 20;
   else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
@@ -1119,6 +1297,30 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const usage = (body && body.usage) || {};
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
+  const profile = WAN_MODELS[model];
+  if (profile?.kind === "mix") {
+    const seconds = usage.video_duration;
+    if (Number.isFinite(seconds) && seconds > 0 && seconds <= profile.maxDuration) facts.seconds = seconds;
+    if (usage.video_ratio === "standard") facts.mode = "wan-std";
+    if (usage.video_ratio === "pro") facts.mode = "wan-pro";
+    return facts;
+  }
+  if (profile?.kind === "happywan") {
+    // HappyWan's duration already includes the input. If a breakdown is
+    // incomplete, use the total only when it agrees with the known part.
+    const input = usage.input_video_duration;
+    const output = usage.output_video_duration;
+    const max = profile.maxDuration;
+    if (input != null && (!Number.isFinite(input) || input < 0 || input > max)) return {};
+    if (output != null && (!Number.isFinite(output) || output <= 0 || output > max)) return {};
+    const seconds = input != null && output != null ? input + output : usage.duration;
+    const minSeconds = (input ?? 0) + (output ?? 0);
+    const maxSeconds = (input ?? max) + (output ?? max);
+    if (Number.isFinite(seconds) && seconds > 0 && seconds >= minSeconds && seconds <= maxSeconds) facts.seconds = seconds;
+    const resolution = normalizeResolution(usage.SR);
+    if (profile.resolutions.includes(resolution)) facts.resolution = resolution;
+    return facts;
+  }
   if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
     const inputSeconds = usage.input_video_duration;
     const outputSeconds = usage.output_video_duration ?? usage.duration;
@@ -1166,7 +1368,10 @@ export function parseTaskResult(ctx, body) {
       }
       return { status: "SUCCESS", url: images[0].image };
     }
-    return { status: "SUCCESS", url: videoURL(body) };
+    const url = videoURL(body);
+    const kind = WAN_MODELS[modelKey(ctx.upstreamModel || ctx.model)]?.kind;
+    if (!url && (kind === "happywan" || kind === "mix")) return { status: "FAILURE", reason: "Bailian task succeeded without a video URL" };
+    return { status: "SUCCESS", url: url };
   }
   if (["FAILED", "CANCELED", "UNKNOWN"].includes(output.task_status)) {
     let reason = body.message || "";
@@ -1243,6 +1448,8 @@ export const native = {
     const req = ctx.body.value,
       input = objectValue(req.input, "input"),
       parameters = objectValue(req.parameters, "parameters");
+    const kind = WAN_MODELS[modelKey(ctx.upstreamModel || req.model)]?.kind;
+    if (kind === "happywan" || kind === "mix") return { kind: "submit", model: req.model, action: videoAction(input), requestBody: req };
     const requestBody = {
       model: req.model,
       metadata: { input: input, parameters: parameters },
@@ -1302,6 +1509,13 @@ export const protocols = {
         "audio",
         "seed",
         "shot_type",
+        "video_url",
+        "mode",
+        "check_image",
+        "reference_task_type",
+        "dynamic_range",
+        "output_format",
+        "return_last_frame",
         "negative_prompt",
         "img_url",
         "image_url",
@@ -1475,7 +1689,8 @@ export const protocols = {
       let req;
       if (ctx.body && ctx.body.kind === "json") req = ctx.body.value;
       else if (ctx.body && ctx.body.kind === "multipart") {
-        if ((ctx.body.files || []).length) throw new Error("Alibaba requires image references to be URLs");
+        const kind = WAN_MODELS[modelKey(ctx.upstreamModel || ctx.model)]?.kind;
+        if (kind !== "happywan" && (ctx.body.files || []).length) throw new Error("Alibaba requires image references to be URLs");
         const first = function (name) {
           const values = (ctx.body.fields || {})[name] || [];
           if (values.length > 1) throw new Error(name + " must be provided once");
@@ -1486,6 +1701,11 @@ export const protocols = {
         for (const name of Object.keys(fields)) {
           if (name === "images") req.images = fields[name] || [];
           else req[name] = first(name);
+        }
+        if ((kind === "happywan" || kind === "mix") && req.metadata_json !== undefined) {
+          if (req.metadata !== undefined) throw new Error("metadata and metadata_json cannot both be provided");
+          req.metadata = req.metadata_json;
+          delete req.metadata_json;
         }
         if (req.metadata !== undefined) {
           let parsed;
@@ -1501,7 +1721,10 @@ export const protocols = {
         else if (req.duration !== undefined) req.seconds = Number(req.duration);
         if (req.duration !== undefined) req.duration = Number(req.duration);
         if (req.seed !== undefined) req.seed = Number(req.seed);
-        for (const key of ["prompt_extend", "watermark", "audio", "auto_duration"]) {
+        const booleans = ["prompt_extend", "watermark", "audio", "auto_duration"];
+        if (kind === "happywan") booleans.push("generate_audio", "return_last_frame");
+        if (kind === "mix") booleans.push("check_image");
+        for (const key of booleans) {
           if (req[key] === undefined) continue;
           if (req[key] !== "true" && req[key] !== "false") throw new Error(key + " must be true or false");
           req[key] = req[key] === "true";
@@ -1537,6 +1760,15 @@ export const protocols = {
         created_at: task.created_at,
         completed_at: task.updated_at,
       };
+      // The public task view has no channel/model properties. Use the
+      // output-only duration from the vendor, never the combined duration.
+      const usage = data.usage || {};
+      const seconds = usage.output_video_duration ?? usage.video_duration;
+      if (Number.isFinite(seconds) && seconds > 0) {
+        output.seconds = String(seconds);
+        const resolution = normalizeResolution(usage.SR);
+        if (WAN_VIDEO_RESOLUTIONS.includes(resolution)) output.size = resolution.toLowerCase();
+      }
       if (data.code) output.error = { code: data.code, message: data.message || "" };
       else if (outputData.code) output.error = { code: outputData.code, message: outputData.message || "" };
       return output;
