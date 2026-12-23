@@ -21,6 +21,8 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	taskplugin "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -386,14 +388,17 @@ func TestDoubaoImageSubmission(t *testing.T) {
 // resolutions each Seedance model offers, reference video input only on
 // Seedance 2.x, and audio output only on Seedance 1.5 pro.
 func TestDoubaoSeedanceUsageFacts(t *testing.T) {
-	_, plugin := newDoubaoPlugin(t)
+	registry, plugin := newDoubaoPlugin(t)
 	const (
-		pro10  = "doubao-seedance-1-0-pro-250528"
-		pro15  = "doubao-seedance-1-5-pro-251215"
-		v20    = "doubao-seedance-2-0-260128"
-		fast20 = "doubao-seedance-2-0-fast-260128"
-		mini20 = "doubao-seedance-2-0-mini-260615"
-		v25    = "doubao-seedance-2-5-260628"
+		pro10   = "doubao-seedance-1-0-pro-250528"
+		pro15   = "doubao-seedance-1-5-pro-251215"
+		v20     = "doubao-seedance-2-0-260128"
+		fast20  = "doubao-seedance-2-0-fast-260128"
+		mini20  = "doubao-seedance-2-0-mini-260615"
+		v25     = "doubao-seedance-2-5-260628"
+		flash25 = "doubao-seedance-2-5-flash-261115"
+		v26     = "doubao-seedance-2-6-261215"
+		flash26 = "doubao-seedance-2-6-flash-261215"
 	)
 	families := []struct {
 		models      []string
@@ -403,17 +408,26 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro10, "doubao-seedance-1-0-lite-t2v", "doubao-seedance-1-0-lite-i2v"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens"}},
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{fast20, mini20, flash25}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v26}, []string{"720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{flash26}, []string{"720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
 		for _, name := range family.models {
 			profiled = append(profiled, name)
 			t.Run(name, func(t *testing.T) {
+				_, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/videos", name)
+				require.True(t, found)
 				schema, examples := plugin.Meta.UsageForModel(name)
 				assert.Equal(t, family.fields, slices.Sorted(maps.Keys(schema)))
 				assert.Equal(t, family.resolutions, schema["resolution"].Enum)
+				if name == flash25 || name == v26 || name == flash26 {
+					expression, ok := billing_setting.ResolveTaskBillingExpr("doubao", "alias", name)
+					require.True(t, ok)
+					require.NoError(t, billing_setting.SmokeTestTaskExpr(expression, schema))
+				}
 				require.NotEmpty(t, examples)
 				for _, example := range examples {
 					assert.Equal(t, family.fields, slices.Sorted(maps.Keys(example.Facts)), example.Label)
@@ -463,6 +477,14 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{"mini rejects a 1080p size", mini20, map[string]any{"size": "1920x1080"}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"fast rejects 4k", fast20, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, fast20 + " resolution must be one of 480p, 720p"},
 		{"2.5 rejects 4k", v25, map[string]any{"metadata": map[string]any{"resolution": "4K"}}, nil, v25 + " resolution must be one of 480p, 720p, 1080p"},
+		{"2.5 Flash rejects 1080p", flash25, map[string]any{"size": "1080p"}, nil, flash25 + " resolution must be one of 480p, 720p"},
+		{"2.5 Flash rejects 4k", flash25, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, flash25 + " resolution must be one of 480p, 720p"},
+		{"2.6 rejects 480p", v26, map[string]any{"metadata": map[string]any{"resolution": "480p"}}, nil, v26 + " resolution must be one of 720p, 1080p, 4k"},
+		{"2.6 Flash rejects 480p", flash26, map[string]any{"size": "480p"}, nil, flash26 + " resolution must be one of 720p, 1080p"},
+		{"2.6 Flash rejects 4k", flash26, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, flash26 + " resolution must be one of 720p, 1080p"},
+		{"2.6 Flash rejects short duration", flash26, map[string]any{"seconds": 3}, nil, "seconds must be -1 or between 4 and 30"},
+		{"2.6 rejects long duration", v26, map[string]any{"seconds": 31}, nil, "seconds must be -1 or between 4 and 30"},
+		{"2.6 rejects draft mode", v26, map[string]any{"metadata": map[string]any{"draft": true}}, nil, "draft is not supported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := map[string]any{"model": tc.model, "prompt": "a cat", "seconds": float64(5)}
@@ -567,6 +589,81 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
 	})
 
+	for _, tc := range []struct {
+		model, resolution string
+		tokens            float64
+	}{
+		{flash25, "720p", 30 * 21600},
+		{v26, "1080p", 30 * 48600},
+		{flash26, "1080p", 30 * 48600},
+	} {
+		t.Run(tc.model+"/automatic reservation", func(t *testing.T) {
+			for _, duration := range []any{nil, -1} {
+				payload := map[string]any{"model": tc.model, "content": []any{
+					map[string]any{"type": "video_url", "role": "reference_video", "video_url": map[string]any{"url": "https://cdn.example/clip.mp4"}},
+				}}
+				if duration != nil {
+					payload["duration"] = duration
+				}
+				decoded, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createTask"}, map[string]any{
+					"body": map[string]any{"kind": "json", "value": payload},
+				})
+				require.NoError(t, err)
+				driver := map[string]any{"model": tc.model, "requestBody": alibabaObject(t, decoded)["requestBody"], "baseUrl": doubaoBaseURL}
+				out, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+				require.NoError(t, err)
+				assert.Equal(t, alibabaObject(t, payload), alibabaObject(t, out)["body"])
+				usage, err := plugin.Engine.Call(t.Context(), "extractUsage", driver)
+				require.NoError(t, err)
+				assert.Equal(t, map[string]any{"tokens": tc.tokens, "resolution": tc.resolution, "video_input": "video"}, alibabaObject(t, usage))
+			}
+		})
+	}
+
+	t.Run("legacy frames cannot reduce the automatic reservation", func(t *testing.T) {
+		usage, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": flash25, "requestBody": map[string]any{"metadata": map[string]any{"frames": 24}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, float64(30*21600), alibabaObject(t, usage)["tokens"])
+	})
+
+	t.Run("legacy ratios relative to 720p without video", func(t *testing.T) {
+		for _, tc := range []struct {
+			model, resolution string
+			without, with     float64
+		}{
+			{flash25, "480p", 1, 28.0 / 46},
+			{flash25, "720p", 1, 28.0 / 46},
+			{v26, "720p", 1, 42.0 / 70},
+			{v26, "", 77.0 / 70, 46.0 / 70},
+			{v26, "1080p", 77.0 / 70, 46.0 / 70},
+			{v26, "4k", 31.0 / 70, 19.0 / 70},
+			{flash26, "720p", 1, 17.0 / 28},
+			{flash26, "", 25.0 / 28, 15.0 / 28},
+			{flash26, "1080p", 25.0 / 28, 15.0 / 28},
+		} {
+			for _, video := range []bool{false, true} {
+				metadata := map[string]any{"resolution": tc.resolution}
+				want := tc.without
+				if video {
+					metadata["content"] = []any{map[string]any{"type": "video_url"}}
+					want = tc.with
+				}
+				value, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+					"model": "alias", "upstreamModel": tc.model, "usagePurpose": "billing_ratios",
+					"requestBody": map[string]any{"metadata": metadata},
+				})
+				require.NoError(t, err)
+				if want == 1 {
+					assert.Nil(t, value, tc.model, tc.resolution)
+				} else {
+					assert.Equal(t, map[string]any{"video_input_ratio": want}, alibabaObject(t, value), tc.model, tc.resolution)
+				}
+			}
+		}
+	})
+
 	t.Run("completion overlays only resolutions the model offers", func(t *testing.T) {
 		for _, tc := range []struct {
 			model      string
@@ -576,6 +673,10 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			{mini20, "1080p", map[string]any{"tokens": float64(90000)}},
 			{v25, "4k", map[string]any{"tokens": float64(90000)}},
 			{v20, "4k", map[string]any{"tokens": float64(90000), "resolution": "4k"}},
+			{flash25, "480p", map[string]any{"tokens": float64(90000), "resolution": "480p"}},
+			{v26, "4K", map[string]any{"tokens": float64(90000), "resolution": "4k"}},
+			{flash26, "720p", map[string]any{"tokens": float64(90000), "resolution": "720p"}},
+			{flash26, "480p", map[string]any{"tokens": float64(90000)}},
 		} {
 			queryContext := map[string]any{"model": tc.model, "upstreamModel": tc.model, "action": "text_to_video"}
 			body := map[string]any{
@@ -587,6 +688,23 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			require.NoError(t, err, tc.model)
 			assert.Equal(t, tc.want, alibabaObject(t, value), tc.model)
 		}
+	})
+
+	t.Run("actual resolution and total tokens reprice an automatic video edit", func(t *testing.T) {
+		expression, ok := billing_setting.GetBuiltinBillingExpr(flash26)
+		require.True(t, ok)
+		completion, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete",
+			map[string]any{"model": flash26, "upstreamModel": "ep-mapped"}, map[string]any{"status": "SUCCESS"},
+			map[string]any{"status": "succeeded", "resolution": "720p", "usage": map[string]any{"total_tokens": 194400}})
+		require.NoError(t, err)
+		result, _, err := service.EvaluateTaskCompletionUsage(&billingexpr.BillingSnapshot{
+			ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
+			TaskUsageBilling: true, QuotaPerUnit: 500000, GroupRatio: 1, EstimatedTier: "1080p·video",
+			UsageFacts: map[string]any{"tokens": float64(30 * 48600), "resolution": "1080p", "video_input": "video"},
+		}, alibabaObject(t, completion))
+		require.NoError(t, err)
+		assert.Equal(t, "720p·video", result.MatchedTier)
+		assert.Equal(t, common.QuotaRound(194400*17/7.30/1_000_000*500000), result.ActualQuotaAfterGroup)
 	})
 }
 

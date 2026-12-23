@@ -18,6 +18,68 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSeedanceBuiltinBilling(t *testing.T) {
+	const (
+		flash26 = "doubao-seedance-2-6-flash-261215"
+		v26     = "doubao-seedance-2-6-261215"
+		flash25 = "doubao-seedance-2-5-flash-261115"
+	)
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	*settings = billing_setting.BillingSetting{}
+
+	for _, tc := range []struct {
+		model, resolution string
+		without, with     float64 // CNY per million tokens
+	}{
+		{flash26, "720p", 28, 17},
+		{flash26, "1080p", 25, 15},
+		{v26, "720p", 70, 42},
+		{v26, "1080p", 77, 46},
+		{v26, "4k", 31, 19},
+		{flash25, "480p", 46, 28},
+		{flash25, "720p", 46, 28},
+	} {
+		expression, ok := billing_setting.ResolveTaskBillingExpr("doubao", tc.model, tc.model)
+		require.True(t, ok, tc.model)
+		for video, cny := range map[string]float64{"none": tc.without, "video": tc.with} {
+			t.Run(tc.model+"/"+tc.resolution+"/"+video, func(t *testing.T) {
+				snap := &billingexpr.BillingSnapshot{
+					ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
+					GroupRatio: 1, QuotaPerUnit: 500000, TaskUsageBilling: true,
+					UsageFacts: map[string]any{"resolution": tc.resolution, "video_input": video},
+				}
+				for _, tokens := range []float64{0, 1_000_000, common.MaxQuota} {
+					result, _, err := service.EvaluateTaskCompletionUsage(snap, map[string]any{"tokens": tokens})
+					require.NoError(t, err)
+					assert.Equal(t, tc.resolution+"·"+video, result.MatchedTier)
+					switch tokens {
+					case 0:
+						assert.Zero(t, result.ActualQuotaAfterGroup)
+					case 1_000_000:
+						assert.InDelta(t, cny/7.30, result.ActualQuotaBeforeGroup/snap.QuotaPerUnit, 1e-13)
+						assert.Equal(t, common.QuotaRound(cny/7.30*snap.QuotaPerUnit), result.ActualQuotaAfterGroup)
+					case common.MaxQuota:
+						// Even the lowest rate exceeds the int32 quota ceiling at the token limit.
+						assert.Equal(t, common.MaxQuota, result.ActualQuotaAfterGroup)
+						require.NotNil(t, result.Clamp)
+						assert.Equal(t, common.QuotaClampOverflow, result.Clamp.Kind)
+					}
+				}
+			})
+		}
+	}
+
+	settings.BillingMode = map[string]string{flash26: billing_setting.BillingModeRatio}
+	_, ok := billing_setting.ResolveTaskBillingExpr("doubao", flash26, flash26)
+	assert.False(t, ok)
+	settings.BillingExpr = map[string]string{v26: `tier("custom", u("tokens") * 12 / 1000000)`}
+	expression, ok := billing_setting.ResolveTaskBillingExpr("doubao", v26, v26)
+	require.True(t, ok)
+	assert.Equal(t, settings.BillingExpr[v26], expression)
+}
+
 func TestGPT6AstraBuiltinBilling(t *testing.T) {
 	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
 	saved := *settings
