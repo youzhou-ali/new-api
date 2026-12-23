@@ -96,7 +96,7 @@ jq -er '.content.audios[].url' generated.json
 
 读取 `content.audios[]` 中的全部音轨。按需读取 `content.video_url`、`content.subtitles`、`content.subtitles_source`。结果只随本次响应返回，下载链接有效期 24 小时。下载时不要携带中转站 Key。公网请求体上限 64 MiB，大素材建议传 URL。翻配耗时较长，客户端应预留至少 30 分钟。断线后先查账再重试。
 
-中转站按 360 秒预留，分轨按最多 6 轨共 2,160 秒预留。成功后按 `usage.duration_ms` 和[对应单价](https://console.volcengine.com/ark/region%3Acn-beijing/model/detail?name=doubao-seed-audio-1-5)结算，默认按 7.30 元兑 1 美元折算。分轨的计费毫秒数已包含各轨总时长。后处理时长 `final_duration_ms` 和请求中的自定义用量字段不参与结算。
+中转站按 360 秒预留，分轨按最多 6 轨共 2,160 秒预留。成功后按 `usage.duration_ms` 和[对应单价](https://console.volcengine.com/ark/region%3Acn-beijing/model/detail?name=doubao-seed-audio-1-5)结算，默认按 7 元兑 1 美元折算。分轨的计费毫秒数已包含各轨总时长。后处理时长 `final_duration_ms` 和请求中的自定义用量字段不参与结算。
 
 ### 渠道配置
 
@@ -273,7 +273,7 @@ curl --fail-with-body --silent --show-error \
 
 ## 计费和错误
 
-查询音色不扣费。合成、生成和转写按中转站当前模型价格及调用分组结算，可在中转后台查看。Seed TTS 2.0 按上游实际计费字符数 `usage.text_words` 结算，音色 ID 不参与定价。Seed TTS 3.0 按[火山计费规则](https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh)预估，汉字计 2 个字符，其余每个字符计 1。默认价为每万计费字符 1.50 元，按 7.30 元兑 1 美元折算。成功后优先按完成帧的 `usage.characters` 结算，未返回用量时沿用预估值。Seed Audio 1.0 按 `original_duration` 秒数结算。录音转写按 5 小时上限预留额度，成功后按 `audio_info.duration` 毫秒数结算并退还差额，失败任务退款。
+查询音色不扣费。合成、生成和转写按中转站当前模型价格及调用分组结算，可在中转后台查看。Seed TTS 2.0 按上游实际计费字符数 `usage.text_words` 结算，音色 ID 不参与定价。Seed TTS 3.0 按[火山计费规则](https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh)预估，汉字计 2 个字符，其余每个字符计 1。默认价为每万计费字符 1.50 元，按 7 元兑 1 美元折算。成功后优先按完成帧的 `usage.characters` 结算，未返回用量时沿用预估值。Seed Audio 1.0 按 `original_duration` 秒数结算。录音转写按 5 小时上限预留额度，成功后按 `audio_info.duration` 毫秒数结算并退还差额，失败任务退款。
 
 提交失败时检查 HTTP 状态和 JSON `error`。处理成功的异步任务以查询响应的 `status` 为准。排查时记录 PackAPI 请求 ID 和任务 ID，避免记录 API Key、带签名的素材地址或完整 Base64 音频。
 

@@ -757,7 +757,7 @@ func TestAlibabaReferenceVideoBilling(t *testing.T) {
 				tc.key: tc.tier, "seconds": 5.2,
 			}})
 			require.NoError(t, err)
-			assert.InDelta(t, tc.cnyPerSecond*5.2/7.3, cost, 1e-9)
+			assert.InDelta(t, tc.cnyPerSecond*5.2/7, cost, 1e-9)
 		})
 	}
 }

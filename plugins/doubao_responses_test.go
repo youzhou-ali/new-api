@@ -699,12 +699,12 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		require.NoError(t, err)
 		result, _, err := service.EvaluateTaskCompletionUsage(&billingexpr.BillingSnapshot{
 			ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
-			TaskUsageBilling: true, QuotaPerUnit: 500000, GroupRatio: 1, EstimatedTier: "1080p·video",
+			TaskUsageBilling: true, QuotaPerUnit: 3_500_000, GroupRatio: 1, EstimatedTier: "1080p·video",
 			UsageFacts: map[string]any{"tokens": float64(30 * 48600), "resolution": "1080p", "video_input": "video"},
 		}, alibabaObject(t, completion))
 		require.NoError(t, err)
 		assert.Equal(t, "720p·video", result.MatchedTier)
-		assert.Equal(t, common.QuotaRound(194400*17/7.30/1_000_000*500000), result.ActualQuotaAfterGroup)
+		assert.Equal(t, 1_652_400, result.ActualQuotaAfterGroup)
 	})
 }
 
