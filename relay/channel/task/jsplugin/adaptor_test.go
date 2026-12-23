@@ -467,7 +467,7 @@ func TestDoubaoSpeechV3CatalogVoiceAndCharacterBilling(t *testing.T) {
 	require.True(t, ok)
 	cost, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: reserved})
 	require.NoError(t, err)
-	assert.InDelta(t, 7*1.5/10000/7.3, cost, 1e-12)
+	assert.InDelta(t, 7*1.5/10000/7, cost, 1e-12)
 	body, err := adaptor.BuildRequestBody(c, info)
 	require.NoError(t, err)
 	url, err := adaptor.BuildRequestURL(info)

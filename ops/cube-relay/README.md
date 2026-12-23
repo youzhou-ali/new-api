@@ -6,6 +6,12 @@
 - 生产 Cube 通过 `cube-cluster_default` 直连 `http://relay:3000`。停止 Cube 用 `docker compose stop`，保留共享网络。
 - 主库和日志使用 Cube 所用 RDS 实例的独立库 `cube_relay_prod`。Redis 只接入中转内部网络。已完成[一次切换](CUTOVER.md)，旧 PostgreSQL 保持停止。
 
+## 人民币计费
+
+Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExchangeRate=7`、`Price=7`、`QuotaPerUnit=3500000`。1 美元 = 7 元 = 700 积分，1 元 = 500,000 原生单位，1 积分 = 5,000 原生单位。切换前的积分和消费记录不重算。
+
+模型表达式按美元计价。美元报价直接填写，人民币报价除以 7 后填写，保留原计费单位。新增 Seedance 时分别核对每个分辨率下有、无视频输入的每百万 Token 价格。升级后检查 `/api/status` 的币种、汇率和额度比例，再通过 `/api/pricing` 核对实际表达式。站点显式定价优先于镜像内置价。
+
 ## 后续升级
 
 在 GitHub Actions 运行 `Build release image (GHCR)`。核对发布版本的数据库要求。中转账号无 DDL 权限，表结构有变化时要先准备并执行对应增量 SQL。首次建表文件不可在已用库上重跑。

@@ -407,13 +407,13 @@ func TestSeedAudio15NativeRelay(t *testing.T) {
 			require.NoError(t, model.DB.Last(&task).Error)
 			assert.Equal(t, model.TaskStatusSuccess, string(task.Status))
 			assert.Empty(t, task.Data)
-			assert.Equal(t, common.QuotaRound(float64(tc.ms)/60000*tc.rate/7.3*common.QuotaPerUnit), task.Quota)
+			assert.Equal(t, common.QuotaRound(float64(tc.ms)/60000*tc.rate/7*common.QuotaPerUnit), task.Quota)
 			reserveSeconds := 360.0
 			if tc.name == "separate" {
 				reserveSeconds *= 6
 			}
 			estimate := task.PrivateData.BillingContext.TieredSnapshot.EstimatedQuotaBeforeGroup
-			assert.InDelta(t, reserveSeconds/60*tc.rate/7.3*common.QuotaPerUnit, estimate, 1e-6)
+			assert.InDelta(t, reserveSeconds/60*tc.rate/7*common.QuotaPerUnit, estimate, 1e-6)
 		})
 	}
 

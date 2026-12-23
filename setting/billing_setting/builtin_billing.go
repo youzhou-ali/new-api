@@ -13,43 +13,43 @@ const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 +
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
 	// Ark Seedance: CNY per million tokens (without/with video input), converted
-	// at CNY 7.30 per USD. The task editor reads literal USD/M token prices.
+	// at CNY 7 per USD. The task editor reads literal USD/M token prices.
 	// 2.6 Flash: 720p 28/17, 1080p 25/15.
-	"doubao-seedance-2-6-flash-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 3.835616438356164 / 1000000) : ` +
-		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 2.328767123287671 / 1000000) : ` +
-		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 3.4246575342465753 / 1000000) : ` +
-		`tier("1080p·video", u("tokens") * 2.0547945205479454 / 1000000)`,
+	"doubao-seedance-2-6-flash-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 4 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 2.4285714285714284 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 3.5714285714285716 / 1000000) : ` +
+		`tier("1080p·video", u("tokens") * 2.142857142857143 / 1000000)`,
 	// 2.6: 720p 70/42, 1080p 77/46, 4k 31/19.
-	"doubao-seedance-2-6-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 9.58904109589041 / 1000000) : ` +
-		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 5.7534246575342465 / 1000000) : ` +
-		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 10.547945205479452 / 1000000) : ` +
-		`u("resolution") == "1080p" && u("video_input") == "video" ? tier("1080p·video", u("tokens") * 6.301369863013699 / 1000000) : ` +
-		`u("resolution") == "4k" && u("video_input") == "none" ? tier("4k·none", u("tokens") * 4.2465753424657535 / 1000000) : ` +
-		`tier("4k·video", u("tokens") * 2.6027397260273974 / 1000000)`,
+	"doubao-seedance-2-6-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 10 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 6 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 11 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "video" ? tier("1080p·video", u("tokens") * 6.571428571428571 / 1000000) : ` +
+		`u("resolution") == "4k" && u("video_input") == "none" ? tier("4k·none", u("tokens") * 4.428571428571429 / 1000000) : ` +
+		`tier("4k·video", u("tokens") * 2.7142857142857144 / 1000000)`,
 	// 2.5 Flash: 480p and 720p 46/28.
-	"doubao-seedance-2-5-flash-261115": `u("resolution") == "480p" && u("video_input") == "none" ? tier("480p·none", u("tokens") * 6.301369863013699 / 1000000) : ` +
-		`u("resolution") == "480p" && u("video_input") == "video" ? tier("480p·video", u("tokens") * 3.835616438356164 / 1000000) : ` +
-		`u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 6.301369863013699 / 1000000) : ` +
-		`tier("720p·video", u("tokens") * 3.835616438356164 / 1000000)`,
+	"doubao-seedance-2-5-flash-261115": `u("resolution") == "480p" && u("video_input") == "none" ? tier("480p·none", u("tokens") * 6.571428571428571 / 1000000) : ` +
+		`u("resolution") == "480p" && u("video_input") == "video" ? tier("480p·video", u("tokens") * 4 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 6.571428571428571 / 1000000) : ` +
+		`tier("720p·video", u("tokens") * 4 / 1000000)`,
 	// https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh
 	// Seed TTS 3.0 tasks cost CNY 1.50 per 10,000 billable characters.
-	// kilochars is in thousands. Convert to USD at CNY 7.30 per USD.
-	"doubao-seed-tts-3.0": `tier("standard", u("kilochars") * 0.15 / 7.3)`,
+	// kilochars is in thousands. Convert to USD at CNY 7 per USD.
+	"doubao-seed-tts-3.0": `tier("standard", u("kilochars") * 0.02142857142857143)`,
 	// https://console.volcengine.com/ark/region%3Acn-beijing/model/detail?name=doubao-seed-audio-1-5
 	// CNY 6, 4, 0.35 and 1 per minute, respectively. The task pricing editor
-	// expects literal USD/second rates (CNY/minute divided by 60 and 7.30).
-	constant.SeedAudio15Model: `u("mode") == "reference_video" ? tier("reference_video", u("seconds") * 0.0136986301369863) : ` +
-		`u("mode") == "dubbing_video" ? tier("dubbing_video", u("seconds") * 0.0091324200913242) : ` +
-		`u("mode") == "separate_audio" ? tier("separate_audio", u("seconds") * 0.0007990867579908675) : ` +
-		`tier("generate_audio", u("seconds") * 0.00228310502283105)`,
-	// https://help.aliyun.com/zh/model-studio/model-pricing (Beijing, CNY 7.30 per USD).
+	// expects literal USD/second rates (CNY/minute divided by 60 and 7).
+	constant.SeedAudio15Model: `u("mode") == "reference_video" ? tier("reference_video", u("seconds") * 0.014285714285714285) : ` +
+		`u("mode") == "dubbing_video" ? tier("dubbing_video", u("seconds") * 0.009523809523809525) : ` +
+		`u("mode") == "separate_audio" ? tier("separate_audio", u("seconds") * 0.0008333333333333334) : ` +
+		`tier("generate_audio", u("seconds") * 0.002380952380952381)`,
+	// https://help.aliyun.com/zh/model-studio/model-pricing (Beijing, CNY 7 per USD).
 	// HappyWan: CNY 0.30/0.60/1.20 per second of input and output at the output resolution.
-	"happywan": `u("resolution") == "480P" ? tier("480P", u("seconds") * 0.0410958904109589) : ` +
-		`u("resolution") == "720P" ? tier("720P", u("seconds") * 0.0821917808219178) : ` +
-		`tier("1080P", u("seconds") * 0.164383561643836)`,
+	"happywan": `u("resolution") == "480P" ? tier("480P", u("seconds") * 0.04285714285714286) : ` +
+		`u("resolution") == "720P" ? tier("720P", u("seconds") * 0.08571428571428572) : ` +
+		`tier("1080P", u("seconds") * 0.17142857142857143)`,
 	// Animate Mix: CNY 0.60/0.90 per output second for standard/professional.
-	"wan2.2-animate-mix": `u("mode") == "wan-pro" ? tier("wan-pro", u("seconds") * 0.123287671232877) : ` +
-		`tier("wan-std", u("seconds") * 0.0821917808219178)`,
+	"wan2.2-animate-mix": `u("mode") == "wan-pro" ? tier("wan-pro", u("seconds") * 0.12857142857142856) : ` +
+		`tier("wan-std", u("seconds") * 0.08571428571428572)`,
 	// https://developers.openai.com/api/docs/pricing (Standard, 2026-09-09).
 	// The Images API reports image output in output_tokens, normalized to c.
 	"gpt-image-2":            `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,

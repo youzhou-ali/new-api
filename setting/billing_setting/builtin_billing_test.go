@@ -47,7 +47,7 @@ func TestSeedanceBuiltinBilling(t *testing.T) {
 			t.Run(tc.model+"/"+tc.resolution+"/"+video, func(t *testing.T) {
 				snap := &billingexpr.BillingSnapshot{
 					ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
-					GroupRatio: 1, QuotaPerUnit: 500000, TaskUsageBilling: true,
+					GroupRatio: 1, QuotaPerUnit: 3_500_000, TaskUsageBilling: true,
 					UsageFacts: map[string]any{"resolution": tc.resolution, "video_input": video},
 				}
 				for _, tokens := range []float64{0, 1_000_000, common.MaxQuota} {
@@ -58,8 +58,8 @@ func TestSeedanceBuiltinBilling(t *testing.T) {
 					case 0:
 						assert.Zero(t, result.ActualQuotaAfterGroup)
 					case 1_000_000:
-						assert.InDelta(t, cny/7.30, result.ActualQuotaBeforeGroup/snap.QuotaPerUnit, 1e-13)
-						assert.Equal(t, common.QuotaRound(cny/7.30*snap.QuotaPerUnit), result.ActualQuotaAfterGroup)
+						assert.InDelta(t, cny/7, result.ActualQuotaBeforeGroup/snap.QuotaPerUnit, 1e-13)
+						assert.Equal(t, common.QuotaRound(cny*500_000), result.ActualQuotaAfterGroup)
 					case common.MaxQuota:
 						// Even the lowest rate exceeds the int32 quota ceiling at the token limit.
 						assert.Equal(t, common.MaxQuota, result.ActualQuotaAfterGroup)

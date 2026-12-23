@@ -289,7 +289,7 @@ func TestBailianVideoRelay(t *testing.T) {
 		require.NoError(t, model.DB.First(&current, user.Id).Error)
 		return current.Quota
 	}
-	quota := func(cny float64) int { return common.QuotaRound(cny / 7.3 * common.QuotaPerUnit) }
+	quota := func(cny float64) int { return common.QuotaRound(cny / 7 * common.QuotaPerUnit) }
 	assert.Equal(t, quota(3.5*0.60), user.Quota-balance())
 
 	for _, duration := range []int{45, -1} {
