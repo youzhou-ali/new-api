@@ -550,7 +550,7 @@
       "post": {
         "summary": "创建视频",
         "deprecated": false,
-        "description": "创建异步视频任务。使用中转站模型令牌，保存响应中的 id 并轮询 GET /v1/videos/{task_id}。Cube 通过 multipart 的 metadata_json 传参考素材和模型选项。百炼模型也接受 JSON 格式的 input 和 parameters，使用这种格式时不要混入顶层 seconds、size 或 metadata。\n\n参考阿里云官方 API [HappyWan](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [Wan Animate Mix](https://help.aliyun.com/zh/model-studio/wan-animate-mix-api)。其他兼容模型参见 [OpenAI 视频接口](https://platform.openai.com/docs/api-reference/videos/create)。",
+        "description": "创建异步视频任务。使用中转站模型令牌，保存响应中的 id 并轮询 GET /v1/videos/{task_id}。Cube 通过 multipart 的 metadata_json 传参考素材和模型选项。Seedance 2.6 和 2.6 Flash 均不支持 480p。百炼模型也接受 JSON 格式的 input 和 parameters，使用这种格式时不要混入顶层 seconds、size 或 metadata。\n\n参考[火山方舟视频生成](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)、阿里云官方 API [HappyWan](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [Wan Animate Mix](https://help.aliyun.com/zh/model-studio/wan-animate-mix-api)。其他兼容模型参见 [OpenAI 视频接口](https://platform.openai.com/docs/api-reference/videos/create)。",
         "operationId": "createVideo",
         "tags": [
           "视频生成/Sora兼容格式"
@@ -573,7 +573,7 @@
                     "type": "string"
                   },
                   "seconds": {
-                    "description": "生成秒数。HappyWan 省略时使用智能时长，编辑时请省略。Animate Mix 随参考视频",
+                    "description": "生成秒数。Seedance 2.6、2.6 Flash、2.5 Flash 支持 4–30 的整数或 -1。HappyWan 省略时使用智能时长，编辑时请省略。Animate Mix 随参考视频",
                     "example": "5",
                     "type": "string"
                   },
@@ -585,7 +585,7 @@
                   },
                   "size": {
                     "type": "string",
-                    "description": "分辨率档位。HappyWan 可选 480p、720p、1080p，Animate Mix 省略"
+                    "description": "分辨率档位。Seedance 2.6 Flash 可选 720p、1080p，2.6 另支持 4k，2.5 Flash 可选 480p、720p。HappyWan 可选 480p、720p、1080p，Animate Mix 省略"
                   },
                   "metadata_json": {
                     "type": "string",
@@ -597,6 +597,16 @@
                 ]
               },
               "examples": {
+                "seedance26FlashEdit": {
+                  "summary": "Seedance 2.6 Flash 编辑参考视频",
+                  "value": {
+                    "model": "doubao-seedance-2-6-flash-261215",
+                    "prompt": "把视频1中的木桌换成绿色台球桌，保留小球、运动轨迹和机位。",
+                    "seconds": "-1",
+                    "size": "720p",
+                    "metadata_json": "{\"omni_reference_task_type\":\"edit\",\"ratio\":\"adaptive\",\"content\":[{\"type\":\"video_url\",\"role\":\"reference_video\",\"video_url\":{\"url\":\"https://cdn.example/motion.mp4\"}}]}"
+                  }
+                },
                 "happywanReference": {
                   "summary": "HappyWan 参考角色和动作生成新镜头",
                   "value": {
@@ -752,6 +762,19 @@
                 }
               },
               "examples": {
+                "seedance26FlashText": {
+                  "summary": "Seedance 2.6 Flash 文生视频",
+                  "value": {
+                    "model": "doubao-seedance-2-6-flash-261215",
+                    "prompt": "固定机位，一只橙色小球沿浅木桌滚向窗边，在阳光下停住。",
+                    "seconds": 5,
+                    "size": "720p",
+                    "metadata": {
+                      "ratio": "16:9",
+                      "generate_audio": false
+                    }
+                  }
+                },
                 "text": {
                   "summary": "HappyWan 文生视频",
                   "value": {

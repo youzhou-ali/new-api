@@ -1,6 +1,6 @@
 # Cube 中转站视频生成 API
 
-Cube 通过中转站异步生成视频。Agent 先看 [Cube 接入](#cube-接入百炼视频)，按目标选 [HappyWan 生成与延长](#happywan-生成与延长)、[HappyWan 编辑](#happywan-视频编辑) 或 [Animate Mix](#wan-animate-mix-换人)。直接调接口可从 [OpenAPI](openapi/relay.json) 选请求体，按 [HTTP 提交](#百炼视频的-http-调用) 和 [轮询下载](#轮询和下载) 执行。
+Cube 通过中转站异步生成视频。Agent 先看 [Cube 接入](#cube-接入百炼视频)，按目标选 [Seedance](#seedance-选型与价格)、[HappyWan 生成与延长](#happywan-生成与延长)、[HappyWan 编辑](#happywan-视频编辑) 或 [Animate Mix](#wan-animate-mix-换人)。直接调接口可从 [OpenAPI](openapi/relay.json) 选请求体，按 [Seedance HTTP 示例](#seedance-http-示例)、[HTTP 提交](#百炼视频的-http-调用) 和 [轮询下载](#轮询和下载) 执行。
 
 阿里云官方 API 文档见 [HappyWan 视频生成](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [万相 Wan 2.2 Animate Mix 视频换人](https://help.aliyun.com/zh/model-studio/wan-animate-mix-api)。官方示例中的百炼域名、Key 和异步请求头由中转站处理。百炼示例只使用已接入的 `happywan` 和 `wan2.2-animate-mix`，不要照抄优速版模型 ID。
 
@@ -28,8 +28,13 @@ curl --fail-with-body --silent --show-error \
 
 | 模型 ID | HTTP 兼容字段 `size` | HTTP 兼容字段 `seconds` |
 | --- | --- | --- |
-| `doubao-seedance-2-0-260128` | `480p`、`720p`、`1080p`、`4k` | 4–15 的整数，或 `-1` |
+| `doubao-seedance-2-6-flash-261215` | `720p`、`1080p` | 4–30 的整数，或 `-1` |
+| `doubao-seedance-2-6-261215` | `720p`、`1080p`、`4k` | 4–30 的整数，或 `-1` |
+| `doubao-seedance-2-5-flash-261115` | `480p`、`720p` | 4–30 的整数，或 `-1` |
 | `doubao-seedance-2-5-260628` | `480p`、`720p`、`1080p` | 4–30 的整数，或 `-1` |
+| `doubao-seedance-2-0-260128` | `480p`、`720p`、`1080p`、`4k` | 4–15 的整数，或 `-1` |
+| `doubao-seedance-2-0-fast-260128` | `480p`、`720p` | 4–15 的整数，或 `-1` |
+| `doubao-seedance-2-0-mini-260615` | `480p`、`720p` | 4–15 的整数，或 `-1` |
 | `MiniMax-H3` | `768P`、`2K` | 4–15 的整数 |
 | `happywan` | `480p`、`720p`、`1080p` | 2–45 的整数，省略或 `-1` 为智能时长。编辑必须用智能时长 |
 | `wan2.2-animate-mix` | 随参考视频 | 随参考视频（2–30 秒） |
@@ -577,7 +582,169 @@ HappyWan 要额外取尾帧时，在 `parameters`、兼容写法的 `metadata` �
 
 ## Seedance 和 MiniMax H3
 
-Seedance 的 `-1` 让模型决定时长，视频编辑时则沿用参考视频时长。分辨率还受生成模式和输入素材限制。Cube 可以先用 `seconds=4` 验证，Seedance 用 `480p`，H3 用 `768P`。 [火山方舟参数](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh) · [MiniMax H3 参数](https://platform.minimax.io/docs/api-reference/video-generation-v2-create)
+### Seedance 选型与价格
+
+**Seedance 2.6 和 2.6 Flash 都不支持 `480p`，传入会在预扣前返回 HTTP 400。** 初次验证可用 2.6 Flash、`720p`、4 秒。需要 `4k` 或更多参考素材时选 2.6 旗舰版。需要 `480p` 且时长超过 15 秒时可选 2.5 Flash。H3 验证用 `768P`、4 秒。分辨率还受生成模式和素材限制，详见[火山方舟参数](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)和 [MiniMax H3 参数](https://platform.minimax.io/docs/api-reference/video-generation-v2-create)。
+
+下表是三款新增型号的方舟标准价。每档按**无视频输入 / 有视频输入**列出人民币元/百万 tokens。只有图片或音频参考时按无视频输入计。末列为 16:9、5 秒、无视频输入的参考费用，按 **720p / 1080p** 排列，单位为元。
+
+| 型号与中转站模型 ID | 输出时长 | 方舟参考素材与用途 | 分辨率及单价（无 / 有） | 5 秒费用（720p / 1080p） |
+| --- | --- | --- | --- | --- |
+| 2.6 Flash `doubao-seedance-2-6-flash-261215` | 4–30 秒或 `-1` | 最多 10 图、5 视频、5 音频。支持首尾帧、全模态参考、编辑、延长和原生音频 | 720p 28 / 17，1080p 25 / 15 | 3.024 / 6.075 |
+| 2.6 旗舰版 `doubao-seedance-2-6-261215` | 4–30 秒或 `-1` | 最多 30 图、10 视频、10 音频，合计 50 份。支持编辑、延长和原生音频，不支持草稿模式 | 720p 70 / 42，1080p 77 / 46，4k 31 / 19 | 7.560 / 18.711 |
+| 2.5 Flash `doubao-seedance-2-5-flash-261115` | 4–30 秒或 `-1` | 可传参考视频。素材数量按方舟该型号限制，最高 720p | 480p 和 720p 均为 46 / 28 | 4.968 / 不支持 |
+
+Cube 的 `VideoGenerate` 一次最多传 4 张参考图、3 段参考视频、3 段参考音频，仍须满足模型限制。更多素材可通过 HTTP 的 `content` 数组提交。首尾帧和全模态参考分开使用。
+
+### Cube 部署 Seedance
+
+将下列对象追加到 `models.json` 的 `deployments` 数组。生产内网用示例地址，开发环境替换为 `https://relay.cubework.me:8443/v1`。保留已有凭证引用、用量请求头和默认模型。先确认渠道启用了 `doubao` 插件和目标模型，再用 `GET /v1/models` 核对令牌权限，用 `MediaModelList({"kind":"video"})` 核对 Cube 加载的部署。
+
+```json
+{
+  "code": "cube-seedance-2.6-flash",
+  "name": "Seedance 2.6 Flash",
+  "kind": "video",
+  "provider": "openai",
+  "vendor": "bytedance",
+  "model": "doubao-seedance-2-6-flash-261215",
+  "api_base": "http://relay:3000/v1",
+  "timeout": 600,
+  "description": "文生视频、首尾帧或图视频音频参考。size 选 720p 或 1080p，seconds 填 4–30 整数或省略，audio 控制声音。首尾帧与参考素材分开用。编辑或延长传 reference_videos，ratio 设为 adaptive，options.omni_reference_task_type 选 edit 或 extend，编辑省略 seconds。"
+}
+```
+
+接入旗舰版或 2.5 Flash 时分别新建部署，按上表替换 `model`，同步调整 `code`、`name` 和 `description` 中的分辨率与能力说明。Agent 调工具时用部署 `code`，HTTP 请求用模型 ID。
+
+### Seedance 的 VideoGenerate 示例
+
+每段 JSON 都是一次独立调用。路径相对当前工作目录，视频须位于能签发公网下载链接的共享存储。Cube 将 `audio` 映射为 `generate_audio`，将 `options` 的字段放进 `metadata_json`。时长、分辨率和比例用顶层 `seconds`、`size`、`ratio`。
+
+**文生视频**。指定 5 秒、720p，关闭声音。
+
+```json
+{
+  "model": "cube-seedance-2.6-flash",
+  "prompt": "固定机位，一只橙色小球沿浅木桌滚向窗边，在阳光下停住。",
+  "seconds": 5,
+  "size": "720p",
+  "ratio": "16:9",
+  "audio": false
+}
+```
+
+**首尾帧**。把首帧和尾帧分别放在两个文件里。只限制开头时省略 `last_frame`。
+
+```json
+{
+  "model": "cube-seedance-2.6-flash",
+  "prompt": "从首帧开始，小球沿桌面向右滚动，逐渐减速，在尾帧指定的位置停下。",
+  "first_frame": "start.png",
+  "last_frame": "end.png",
+  "seconds": 5,
+  "size": "1080p",
+  "ratio": "adaptive"
+}
+```
+
+**图、视频、音频全模态参考**。按素材类型分别编号。
+
+```json
+{
+  "model": "cube-seedance-2.6-flash",
+  "prompt": "保留图1中小球的条纹，参考视频1的弹跳轨迹，让每次落地都对齐音频1的鼓点。",
+  "reference_images": ["ball.png"],
+  "reference_videos": ["motion.mp4"],
+  "reference_audio": ["beat.mp3"],
+  "seconds": 5,
+  "size": "720p",
+  "ratio": "16:9",
+  "audio": true,
+  "options": {"omni_reference_task_type": "reference"}
+}
+```
+
+**视频编辑**。用一段参考视频，`ratio` 必须为 `adaptive`。Cube 省略 `seconds`，直接调方舟格式时写 `duration: -1`，使输出沿用原片时长。不要在 `options` 填 `duration`。
+
+```json
+{
+  "model": "cube-seedance-2.6-flash",
+  "prompt": "把视频1中的木桌换成绿色台球桌，保留小球、运动轨迹和机位。",
+  "reference_videos": ["motion.mp4"],
+  "size": "720p",
+  "ratio": "adaptive",
+  "options": {"omni_reference_task_type": "edit"}
+}
+```
+
+**视频延长**。用提示词说明从原片的哪一端接续，以及新镜头的内容。
+
+```json
+{
+  "model": "cube-seedance-2.6-flash",
+  "prompt": "从视频1的结尾向后延长，小球滚出画面，镜头停在空桌上。",
+  "reference_videos": ["motion.mp4"],
+  "seconds": 5,
+  "size": "720p",
+  "ratio": "adaptive",
+  "options": {"omni_reference_task_type": "extend"}
+}
+```
+
+### Seedance HTTP 示例
+
+一次任务只选一个创建入口。以下两种写法使用同一中转站根地址和模型令牌。兼容入口 `POST /v1/videos` 创建后按[轮询和下载](#轮询和下载)取成片。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${RELAY_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  "${RELAY_BASE_URL}/v1/videos" --data-binary @- > task.json <<'JSON'
+{
+  "model": "doubao-seedance-2-6-flash-261215",
+  "prompt": "固定机位，一只橙色小球沿浅木桌滚向窗边，在阳光下停住。",
+  "seconds": 5,
+  "size": "720p",
+  "metadata": {"ratio": "16:9", "generate_audio": false}
+}
+JSON
+```
+
+原生入口 `POST /doubao/api/v3/contents/generations/tasks` 使用方舟字段。以下是视频编辑请求，先将示例 URL 换成方舟可下载的素材链接。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${RELAY_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  "${RELAY_BASE_URL}/doubao/api/v3/contents/generations/tasks" --data-binary @- > task.json <<'JSON'
+{
+  "model": "doubao-seedance-2-6-flash-261215",
+  "content": [
+    {"type": "text", "text": "把视频1中的木桌换成绿色台球桌，保留小球、运动轨迹和机位。"},
+    {"type": "video_url", "role": "reference_video", "video_url": {"url": "https://cdn.example/motion.mp4"}}
+  ],
+  "omni_reference_task_type": "edit",
+  "ratio": "adaptive",
+  "duration": -1,
+  "resolution": "720p",
+  "generate_audio": true
+}
+JSON
+
+TASK_ID=$(jq -er '.id' task.json)
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${RELAY_API_KEY}" \
+  "${RELAY_BASE_URL}/doubao/api/v3/contents/generations/tasks/${TASK_ID}"
+```
+
+原生查询返回 `status: "succeeded"` 后取 `content.video_url`，下载外部链接时不要携带中转站令牌。也可以用同一任务 ID 从中转站的 `GET /v1/videos/{id}/content` 下载。
+
+### Seedance 预扣与结算
+
+- 三款新增型号的内置价按 **7.30 元人民币兑 1 美元**换算。实际扣费还受管理员显式定价和分组倍率影响。
+- 预扣按输出时长估算，公式为 `秒数 × 宽 × 高 × 24 / 1024`。省略分辨率时，2.6 和 2.6 Flash 按 1080p 预扣，2.5 Flash 按 720p 预扣。省略时长或传 `-1` 都按 30 秒预扣。预扣档位不会写回请求。预算有限时明确指定分辨率和时长。
+- 同为 16:9、5 秒，720p 估算 108,000 tokens，1080p 估算 243,000 tokens。以 2.6 Flash 的 720p 为例，文生视频约为 `108000 × 28 / 1000000 = 3.024` 元。有参考视频时按有视频输入单价预扣，预估不含输入片长。若输入 4 秒、输出 5 秒，方舟报告 194,400 tokens，则结算 `194400 × 17 / 1000000 = 3.3048` 元。
+- 成功后先取正数 `usage.completion_tokens`，无有效值时取 `usage.total_tokens`。用实际 tokens 和模型支持的实际分辨率分别覆盖预估，保留提交时的参考视频标记，按提交时的表达式多退少补。缺失或无效的字段沿用预估。任务失败退回预扣。
 
 ### 文生视频和参考素材
 

@@ -14,6 +14,9 @@ const VIDEO_MODELS = {
   "doubao-seedance-2-0-fast-260128": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
   "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
   "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-5-flash-261115": { resolutions: ["480p", "720p"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-6-261215": { resolutions: ["720p", "1080p", "4k"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-6-flash-261215": { resolutions: ["720p", "1080p"], maxDuration: 30, videoInput: true },
 };
 // Every Ark resolution tier; an endpoint ID reached through channel mapping
 // without a declared profile keeps them all and the longest Seedance duration.
@@ -145,11 +148,13 @@ function videoOptions(req) {
   return { ...objectValue(metadata, "metadata"), ...options };
 }
 
-function videoDuration(value) {
+function videoDuration(value, profile) {
   const seconds = Number(value);
   if ((typeof value !== "number" && typeof value !== "string") ||
       (seconds !== -1 && (!Number.isInteger(seconds) || seconds <= 0 || seconds > 3600)))
     throw new Error("seconds must be -1 or between 1 and 3600");
+  if (profile && usesDurationOnly(profile) && seconds !== -1 && (seconds < 4 || seconds > profile.maxDuration))
+    throw new Error("seconds must be -1 or between 4 and " + profile.maxDuration);
   return seconds;
 }
 
@@ -255,7 +260,7 @@ function seedanceUsageSchema(profile) {
     tokens: {
       type: "number",
       unit: "token",
-      description: { en: "Billing token unit price", zh: "计费 Token 单价" },
+      description: { en: "Video generation unit price", zh: "视频生成单价" },
     },
     // Output video resolution; Seedance token unit price varies by resolution tier.
     resolution: {
@@ -292,7 +297,7 @@ function seedanceUsageExamples(profile) {
     resolution: resolution,
     seconds: 5,
   }));
-  if (profile.videoInput) specs.push({ label: "720p · 5s (+4s 输入视频)", resolution: "720p", seconds: 9, video_input: "video" });
+  if (profile.videoInput) specs.push({ label: "720p · 5s · 4s 输入视频", resolution: "720p", seconds: 9, video_input: "video" });
   if (profile.audio) specs.push({ label: "720p · 5s · 无声", resolution: "720p", seconds: 5, generate_audio: false });
   return specs.map((spec) => {
     const facts = { tokens: Math.round(estimateTokens(spec.seconds, spec.resolution)), resolution: spec.resolution };
@@ -329,7 +334,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.0",
+  version: "1.6.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -431,14 +436,21 @@ function videoProfile(ctx) {
   return DEFAULT_VIDEO_PROFILE;
 }
 
+// These models use 4–30 seconds or automatic duration. A stray legacy
+// frames field must not reduce the reservation for an automatic request.
+function usesDurationOnly(profile) {
+  return profile === VIDEO_MODELS["doubao-seedance-2-5-flash-261115"] ||
+    profile === VIDEO_MODELS["doubao-seedance-2-6-261215"] ||
+    profile === VIDEO_MODELS["doubao-seedance-2-6-flash-261215"];
+}
+
 // Resolution tier the reservation is estimated at: the requested tier or the
 // tier of a WxH size, rejecting tiers the model does not offer. A request that
 // leaves the resolution to Ark reserves the model's highest tier up to 1080p;
 // completion overlays the delivered resolution.
-function videoResolution(ctx) {
+function videoResolution(ctx, profile) {
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
-  const profile = videoProfile(ctx);
   const raw = trimmed(metadata.resolution || req.size).toLowerCase();
   const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || raw.replace("*", "x").split("x").length === 2;
   if (!recognized) return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
@@ -467,6 +479,16 @@ function estimateTokens(seconds, resolution) {
 function videoInputRatio(model, resolution, content) {
   const video = hasVideo(content);
   const res = trimmed(resolution).toLowerCase();
+  if (model === "doubao-seedance-2-6-flash-261215") {
+    if (!res || res === "1080p") return video ? 15 / 28 : 25 / 28;
+    return video ? 17 / 28 : 1;
+  }
+  if (model === "doubao-seedance-2-6-261215") {
+    if (res === "4k") return video ? 19 / 70 : 31 / 70;
+    if (!res || res === "1080p") return video ? 46 / 70 : 77 / 70;
+    return video ? 42 / 70 : 1;
+  }
+  if (model === "doubao-seedance-2-5-flash-261115") return video ? 28 / 46 : 1;
   if (model === "doubao-seedance-2-5-260628") {
     if (res === "1080p") return video ? 7.0 / 10.7 : 11.7 / 10.7;
     return video ? 42 / 70 : 1;
@@ -803,7 +825,10 @@ export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
   const metadata = req.metadata || {};
   // Reject output tiers the model does not offer before any quota is reserved.
-  videoResolution(ctx);
+  const profile = videoProfile(ctx);
+  videoResolution(ctx, profile);
+  if (profile === VIDEO_MODELS["doubao-seedance-2-6-261215"] && (metadata.draft === true || draftTaskIds(metadata.content).length))
+    throw new Error("draft is not supported by Seedance 2.6");
   const body = { ...metadata, model: ctx.upstreamModel || ctx.model || req.model };
   const images = Array.isArray(req.images) ? req.images : [];
   const content = images.map((url) => ({ type: "image_url", image_url: { url } })).concat(metadata.content || []);
@@ -815,7 +840,8 @@ export function buildSubmitRequest(ctx) {
   }
   body.content = rewriteDraftTaskContent(content, ctx.originTasks);
   // -1 lets the model pick the length; extractUsage reserves the longest one.
-  if (req.seconds !== undefined) body.duration = videoDuration(req.seconds);
+  if (req.seconds !== undefined || (usesDurationOnly(profile) && body.duration !== undefined))
+    body.duration = videoDuration(req.seconds ?? body.duration, profile);
   return {
     url: apiRoot(ctx) + "/api/v3/contents/generations/tasks",
     method: "POST",
@@ -862,14 +888,14 @@ export function extractUsage(ctx) {
   // A missing duration or -1 (the model picks the length; Seedance 2.5
   // defaults to it) reserves the longest duration the model can produce.
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
-  if (seconds === -1) seconds = profile.maxDuration;
+  if (seconds === -1 || (!seconds && usesDurationOnly(profile))) seconds = profile.maxDuration;
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : profile.maxDuration;
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
-  const resolution = videoResolution(ctx);
+  const resolution = videoResolution(ctx, profile);
   const facts = { tokens: estimateTokens(seconds, resolution), resolution: resolution };
   // Every model reports video_input, including those whose profile omits it:
   // expressions saved when all Seedance models declared the field then keep

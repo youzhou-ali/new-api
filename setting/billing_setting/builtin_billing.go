@@ -12,6 +12,25 @@ const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 +
 // Built-in token prices use actual USD per million tokens. Keep new model
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
+	// Ark Seedance: CNY per million tokens (without/with video input), converted
+	// at CNY 7.30 per USD. The task editor reads literal USD/M token prices.
+	// 2.6 Flash: 720p 28/17, 1080p 25/15.
+	"doubao-seedance-2-6-flash-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 3.835616438356164 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 2.328767123287671 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 3.4246575342465753 / 1000000) : ` +
+		`tier("1080p·video", u("tokens") * 2.0547945205479454 / 1000000)`,
+	// 2.6: 720p 70/42, 1080p 77/46, 4k 31/19.
+	"doubao-seedance-2-6-261215": `u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 9.58904109589041 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "video" ? tier("720p·video", u("tokens") * 5.7534246575342465 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "none" ? tier("1080p·none", u("tokens") * 10.547945205479452 / 1000000) : ` +
+		`u("resolution") == "1080p" && u("video_input") == "video" ? tier("1080p·video", u("tokens") * 6.301369863013699 / 1000000) : ` +
+		`u("resolution") == "4k" && u("video_input") == "none" ? tier("4k·none", u("tokens") * 4.2465753424657535 / 1000000) : ` +
+		`tier("4k·video", u("tokens") * 2.6027397260273974 / 1000000)`,
+	// 2.5 Flash: 480p and 720p 46/28.
+	"doubao-seedance-2-5-flash-261115": `u("resolution") == "480p" && u("video_input") == "none" ? tier("480p·none", u("tokens") * 6.301369863013699 / 1000000) : ` +
+		`u("resolution") == "480p" && u("video_input") == "video" ? tier("480p·video", u("tokens") * 3.835616438356164 / 1000000) : ` +
+		`u("resolution") == "720p" && u("video_input") == "none" ? tier("720p·none", u("tokens") * 6.301369863013699 / 1000000) : ` +
+		`tier("720p·video", u("tokens") * 3.835616438356164 / 1000000)`,
 	// https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh
 	// Seed TTS 3.0 tasks cost CNY 1.50 per 10,000 billable characters.
 	// kilochars is in thousands. Convert to USD at CNY 7.30 per USD.
