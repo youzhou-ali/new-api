@@ -107,7 +107,7 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			actualKeys = append(actualKeys, entry.Name())
 		}
 	}
-	assert.ElementsMatch(t, append([]string{"seed-audio", "doubao-speech"}, responsesPluginKeys...), actualKeys)
+	assert.ElementsMatch(t, append([]string{"seed-audio", "doubao-speech", "sandai"}, responsesPluginKeys...), actualKeys)
 
 	for _, key := range responsesPluginKeys {
 		t.Run(key, func(t *testing.T) {

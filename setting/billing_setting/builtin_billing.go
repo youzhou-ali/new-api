@@ -12,6 +12,9 @@ const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 +
 // Built-in token prices use actual USD per million tokens. Keep new model
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
+	// https://platform.sandai.cn/docs/model-pricing/ — real-time MAGI-2,
+	// CNY 0.50 per output second at CNY 7 per USD.
+	"magi-2": `tier("standard", u("seconds") * 0.07142857142857142)`,
 	// Ark Seedance: CNY per million tokens (without/with video input), converted
 	// at CNY 7 per USD. The task editor reads literal USD/M token prices.
 	// 2.6 Flash: 720p 28/17, 1080p 25/15.

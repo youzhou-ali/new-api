@@ -10,6 +10,7 @@ import (
 	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -386,4 +387,197 @@ func TestBailianVideoRelay(t *testing.T) {
 	service.RunTaskPollingOnce(t.Context(), nil)
 	assert.Contains(t, send(httptest.NewRequest(http.MethodGet, path, nil)), "failed")
 	assert.Equal(t, before, balance())
+}
+func TestSandAIVideoRelay(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}, &model.Log{}))
+	service.InitHttpClient()
+	plugin, ok := jsplugin.DefaultRegistry.Get("sandai")
+	require.True(t, ok)
+	assert.Equal(t, []string{"magi-2"}, plugin.Meta.Models)
+	assert.Empty(t, plugin.Meta.ChannelTypes)
+	assert.Empty(t, plugin.Meta.Routes)
+	engine, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{plugin}, productionPluginRouteHandlers)
+	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+
+	user := model.User{Username: "sandai", Group: "default", Status: common.UserStatusEnabled, Quota: 30_000_000}
+	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "sandaivideoclient", UnlimitedQuota: true, ExpiredTime: -1}
+	require.NoError(t, model.DB.Create(&token).Error)
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "sandai", Key: "sand-key",
+		BaseURL: &plugin.Meta.BaseURL, Group: "default", Models: "magi-2"}
+	ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "sandai"})
+	require.NoError(t, ch.Insert())
+	previous, limit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	constant.TaskQueryLimit = 10
+	t.Cleanup(func() {
+		service.GetTaskAdaptorFunc, constant.TaskQueryLimit = previous, limit
+	})
+
+	const tasks = "https://api.sandai.cn/compatible/ark/api/v3/contents/generations/tasks"
+	const privateID = "987654321012345678"
+	const cdn = "https://93.184.216.34/video.mp4?signature=fresh"
+	var expected, result string
+	var submitted, queries int
+	submitStatus := http.StatusOK
+	transport := speakerTransport(func(r *http.Request) (*http.Response, error) {
+		status, mime, payload := http.StatusOK, "application/json", ""
+		switch r.URL.String() {
+		case tasks:
+			submitted++
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "Bearer sand-key", r.Header.Get("Authorization"))
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.JSONEq(t, expected, string(body))
+			payload = fmt.Sprintf(`{"id":%q}`, privateID)
+			status = submitStatus
+			if status == http.StatusUnauthorized {
+				payload = `{"error":{"code":"AuthenticationError","message":"Invalid API key"}}`
+			}
+		case tasks + "/" + privateID:
+			queries++
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "Bearer sand-key", r.Header.Get("Authorization"))
+			payload = result
+		case cdn:
+			assert.Empty(t, r.Header.Get("Authorization"))
+			mime, payload = "video/mp4", "mp4-bytes"
+		default:
+			return nil, fmt.Errorf("unexpected request %s", r.URL)
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+	})
+	for _, client := range []*http.Client{service.GetHttpClient(), service.GetSSRFProtectedHTTPClient()} {
+		original := client.Transport
+		client.Transport = transport
+		t.Cleanup(func() { client.Transport = original })
+	}
+
+	send := func(req *http.Request, status int) string {
+		t.Helper()
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		require.Equal(t, status, out.Code, out.Body.String())
+		for _, private := range []string{privateID, "signature=", "sand-key"} {
+			assert.NotContains(t, out.Body.String(), private)
+		}
+		return out.Body.String()
+	}
+	jsonRequest := func(body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+	submit := func(req *http.Request) string {
+		t.Helper()
+		var task struct{ ID string }
+		require.NoError(t, common.Unmarshal([]byte(send(req, http.StatusOK)), &task))
+		require.NotEmpty(t, task.ID)
+		return "/v1/videos/" + task.ID
+	}
+	spent := func() int {
+		t.Helper()
+		var current model.User
+		require.NoError(t, model.DB.First(&current, user.Id).Error)
+		return user.Quota - current.Quota
+	}
+	cost := func(seconds float64) int { return common.QuotaRound(seconds * 0.50 / 7 * common.QuotaPerUnit) }
+	for _, fields := range []string{
+		`"seconds":3`, `"seconds":30.5`, `"metadata":{"duration":31}`, `"seconds":4,"metadata_json":"{\"duration\":30}"`,
+		`"size":"720p"`, `"ratio":"2:1"`, `"metadata":{"callback_url":"https://example.com"}`,
+		`"content":[{"type":"image_url","role":"last_frame","image_url":{"url":"https://example.com/end.jpg"}}]`,
+		`"input_reference":"https://example.com/frame.jpg","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://example.com/ref.mp4"}}]`,
+		`"content":[{"type":"image_url","role":"first_frame","image_url":{"url":{"__fileRef":"malformed"}}}]`,
+	} {
+		send(jsonRequest(`{"model":"magi-2","prompt":"x",`+fields+`}`), http.StatusBadRequest)
+	}
+	assert.Zero(t, submitted)
+	assert.Zero(t, spent())
+
+	// Cube sends the first frame as a file and the last frame in metadata_json.
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	for name, value := range map[string]string{
+		"model": "magi-2", "prompt": "sunrise", "seconds": "-1", "size": "1080p",
+		"metadata_json": `{"seed":0,"generate_audio":false,"ratio":"9:16","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}]}`,
+	} {
+		require.NoError(t, writer.WriteField(name, value))
+	}
+	part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="frame.png"`}, "Content-Type": {"image/png"}})
+	require.NoError(t, err)
+	_, err = part.Write([]byte("a"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	expected = `{"model":"magi-2","duration":-1,"resolution":"1080p","ratio":"9:16","seed":0,"generate_audio":false,"content":[
+		{"type":"text","text":"sunrise"},{"type":"image_url","role":"first_frame","image_url":{"url":"data:image/png;base64,YQ=="}},
+		{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}]}`
+	path := submit(req)
+	require.Equal(t, cost(30), spent())
+	status := func() string {
+		t.Helper()
+		return send(httptest.NewRequest(http.MethodGet, path, nil), http.StatusOK)
+	}
+	for _, step := range []struct{ upstream, public string }{{"queued", "queued"}, {"running", "in_progress"}} {
+		result = fmt.Sprintf(`{"id":%q,"status":%q}`, privateID, step.upstream)
+		service.RunTaskPollingOnce(t.Context(), nil)
+		assert.Contains(t, status(), `"status":"`+step.public+`"`)
+		assert.Equal(t, cost(30), spent())
+	}
+	result = `{"status":"succeeded","duration":8,"updated_at":1,"content":{"video_url":"https://93.184.216.34/video.mp4?signature=expired"}}`
+	service.RunTaskPollingOnce(t.Context(), nil)
+	var video struct{ Status, Seconds, Size, Model string }
+	require.NoError(t, common.Unmarshal([]byte(status()), &video))
+	require.Equal(t, "completed", video.Status)
+	assert.Equal(t, "magi-2", video.Model)
+	assert.Equal(t, "8", video.Seconds)
+	assert.Equal(t, "1080p", video.Size)
+	assert.Equal(t, cost(8), spent())
+	result = fmt.Sprintf(`{"status":"succeeded","duration":8,"content":{"video_url":%q}}`, cdn)
+	assert.Equal(t, "mp4-bytes", send(httptest.NewRequest(http.MethodGet, path+"/content", nil), http.StatusOK))
+	assert.Equal(t, 4, queries)
+	assert.Equal(t, cost(8), spent())
+
+	const refs = `[{"type":"image_url","role":"reference_image","image_url":{"url":"https://example.com/a.jpg"}},
+		{"type":"video_url","role":"reference_video","video_url":{"url":"https://example.com/b.mp4"}},
+		{"type":"audio_url","role":"reference_audio","audio_url":{"url":"data:audio/wav;base64,YQ=="}}]`
+	expected = `{"model":"magi-2","duration":30,"ratio":"adaptive","resolution":"1080p","content":` + refs + `}`
+	path = submit(jsonRequest(`{"model":"magi-2","seconds":30,"metadata":{"content":` + refs + `}}`))
+	assert.Equal(t, cost(8)+cost(30), spent())
+	result = `{"status":"failed","error":{"code":"InvalidParameter","message":"invalid reference"}}`
+	service.RunTaskPollingOnce(t.Context(), nil)
+	failed := status()
+	assert.Contains(t, failed, `"status":"failed"`)
+	assert.Contains(t, failed, "InvalidParameter")
+	assert.Equal(t, cost(8), spent())
+
+	expected = `{"model":"magi-2","duration":5,"ratio":"adaptive","resolution":"1080p","content":[{"type":"text","text":"waves"}]}`
+	path = submit(jsonRequest(`{"model":"magi-2","prompt":"waves"}`))
+	assert.Equal(t, cost(8)+cost(5), spent())
+	result = fmt.Sprintf(`{"status":"succeeded","updated_at":%d,"content":{"video_url":%q}}`, time.Now().Unix(), cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	before := queries
+	assert.Equal(t, "mp4-bytes", send(httptest.NewRequest(http.MethodGet, path+"/content", nil), http.StatusOK))
+	assert.Equal(t, before, queries)
+	assert.Equal(t, cost(8)+cost(5), spent())
+	assert.Equal(t, 3, submitted)
+
+	submitStatus = http.StatusUnauthorized
+	expected = `{"model":"magi-2","duration":4,"ratio":"16:9","resolution":"1080p","generate_audio":false,"content":[{"type":"text","text":"waves"}]}`
+	send(jsonRequest(`{"model":"magi-2","prompt":"waves","duration":4,"ratio":"16:9","generate_audio":false}`), http.StatusUnauthorized)
+	// A rejected submission refunds the wallet asynchronously.
+	assert.EventuallyWithT(t, func(check *assert.CollectT) {
+		var current model.User
+		if assert.NoError(check, model.DB.First(&current, user.Id).Error) {
+			assert.Equal(check, cost(8)+cost(5), user.Quota-current.Quota)
+		}
+	}, time.Second, time.Millisecond)
 }

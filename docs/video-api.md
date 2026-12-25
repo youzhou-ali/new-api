@@ -28,6 +28,7 @@ curl --fail-with-body --silent --show-error \
 
 | 模型 ID | HTTP 兼容字段 `size` | HTTP 兼容字段 `seconds` |
 | --- | --- | --- |
+| [`magi-2`](#sand-ai-magi-2-单条生成) | `1080p` | 4–30 的整数，省略为 5 秒，`-1` 为自动时长 |
 | `doubao-seedance-2-6-flash-261215` | `720p`、`1080p` | 4–30 的整数，或 `-1` |
 | `doubao-seedance-2-6-261215` | `720p`、`1080p`、`4k` | 4–30 的整数，或 `-1` |
 | `doubao-seedance-2-5-flash-261115` | `480p`、`720p` | 4–30 的整数，或 `-1` |
@@ -38,6 +39,22 @@ curl --fail-with-body --silent --show-error \
 | `MiniMax-H3` | `768P`、`2K` | 4–15 的整数 |
 | `happywan` | `480p`、`720p`、`1080p` | 2–45 的整数，省略或 `-1` 为智能时长。编辑必须用智能时长 |
 | `wan2.2-animate-mix` | 随参考视频 | 随参考视频（2–30 秒） |
+
+## Sand AI MAGI-2 单条生成
+
+在中转站新建「任务插件」渠道（类型 61），选 `sandai`，根地址用 `https://api.sandai.cn`，只添加模型 `magi-2`。将国内站 API Key 填在该渠道的密钥栏。调用方继续使用中转站模型令牌。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${RELAY_API_KEY}" -H 'Content-Type: application/json' \
+  -d '{"model":"magi-2","prompt":"白鹭飞过清晨的湖面","seconds":4,"metadata":{"ratio":"16:9","generate_audio":false}}' \
+  "${RELAY_BASE_URL}/v1/videos" > task.json
+```
+
+按[轮询和下载](#轮询和下载)取成片。创建请求不保证幂等，超时后先核对任务记录。插件在下载链接接近一小时有效期时重新查询。没有返回任务 ID 时，勿直接重复提交。
+
+- `ratio` 默认 `adaptive`，也可选 `21:9`、`16:9`、`4:3`、`1:1`、`3:4` 或 `9:16`。首帧用 `input_reference`，可在 `metadata.content` 加一张 `last_frame`。普通参考图、视频、音频可混用，与首尾帧互斥。素材使用 HTTPS 直链，图片和音频也支持 data URL。表单请求用 `metadata_json` 传 JSON 字符串。各项格式见[方舟兼容接口](https://platform.sandai.cn/docs/ark-generations/)。
+- [单条生成价格](https://platform.sandai.cn/docs/model-pricing/)为每秒 ¥0.50。按请求时长预扣，自动时长先预扣 30 秒。成功时按上游返回的有效 `duration` 结算，缺失或异常时保留预扣，失败退回预扣。若只上传插件，需为 `sandai` 的 `magi-2` 单独配置任务计费表达式 `tier("standard", u("seconds") * 0.07142857142857142)`，按 ¥7 兑 1 美元换算。
 
 ## Cube 接入百炼视频
 
