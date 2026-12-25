@@ -30,7 +30,7 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function readFields(body) {
+function readFields({ body, upstreamModel }) {
   let fields;
   if (body.kind === "json" && isObject(body.value)) {
     fields = body.value;
@@ -44,7 +44,7 @@ function readFields(body) {
     throw new Error("JSON object or multipart body required");
   }
   const { model, prompt, seconds, size, input_reference, metadata, metadata_json, ...options } = fields;
-  if (model !== MODEL) throw new Error("unsupported Sand AI model");
+  if ((upstreamModel || model) !== MODEL) throw new Error("unsupported Sand AI model");
   if (metadata !== undefined && metadata_json !== undefined) throw new Error("provide only one of metadata and metadata_json");
   const raw = metadata ?? metadata_json ?? {};
   const extra = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -141,7 +141,7 @@ function videoContent(req, files) {
 }
 
 function decodeRequest(ctx) {
-  const req = readFields(ctx.body);
+  const req = readFields(ctx);
   const params = req.params;
   if (req.seconds !== undefined && params.duration !== undefined && duration(req.seconds) !== duration(params.duration))
     throw new Error("seconds and duration must match");

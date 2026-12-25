@@ -409,9 +409,16 @@ func TestSandAIVideoRelay(t *testing.T) {
 	token := model.Token{UserId: user.Id, Key: "sandaivideoclient", UnlimitedQuota: true, ExpiredTime: -1}
 	require.NoError(t, model.DB.Create(&token).Error)
 	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "sandai", Key: "sand-key",
-		BaseURL: &plugin.Meta.BaseURL, Group: "default", Models: "magi-2"}
+		BaseURL: &plugin.Meta.BaseURL, Group: "default", Models: "magi-2,video-alias",
+		ModelMapping: common.GetPointer(`{"video-alias":"magi-2"}`)}
 	ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "sandai"})
 	require.NoError(t, ch.Insert())
+	// The alias cache outlives each test's in-memory database.
+	model.InitChannelCache()
+	t.Cleanup(func() {
+		assert.NoError(t, ch.Delete())
+		model.InitChannelCache()
+	})
 	previous, limit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
 	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
 	constant.TaskQueryLimit = 10
@@ -424,7 +431,7 @@ func TestSandAIVideoRelay(t *testing.T) {
 	const cdn = "https://93.184.216.34/video.mp4?signature=fresh"
 	var expected, result string
 	var submitted, queries int
-	submitStatus := http.StatusOK
+	submitStatus, submitBody := http.StatusOK, fmt.Sprintf(`{"id":%q}`, privateID)
 	transport := speakerTransport(func(r *http.Request) (*http.Response, error) {
 		status, mime, payload := http.StatusOK, "application/json", ""
 		switch r.URL.String() {
@@ -435,11 +442,10 @@ func TestSandAIVideoRelay(t *testing.T) {
 			body, err := io.ReadAll(r.Body)
 			assert.NoError(t, err)
 			assert.JSONEq(t, expected, string(body))
-			payload = fmt.Sprintf(`{"id":%q}`, privateID)
-			status = submitStatus
-			if status == http.StatusUnauthorized {
-				payload = `{"error":{"code":"AuthenticationError","message":"Invalid API key"}}`
+			if submitStatus == 0 {
+				return nil, io.ErrUnexpectedEOF
 			}
+			status, payload = submitStatus, submitBody
 		case tasks + "/" + privateID:
 			queries++
 			assert.Equal(t, http.MethodGet, r.Method)
@@ -570,14 +576,44 @@ func TestSandAIVideoRelay(t *testing.T) {
 	assert.Equal(t, cost(8)+cost(5), spent())
 	assert.Equal(t, 3, submitted)
 
-	submitStatus = http.StatusUnauthorized
 	expected = `{"model":"magi-2","duration":4,"ratio":"16:9","resolution":"1080p","generate_audio":false,"content":[{"type":"text","text":"waves"}]}`
-	send(jsonRequest(`{"model":"magi-2","prompt":"waves","duration":4,"ratio":"16:9","generate_audio":false}`), http.StatusUnauthorized)
-	// A rejected submission refunds the wallet asynchronously.
-	assert.EventuallyWithT(t, func(check *assert.CollectT) {
-		var current model.User
-		if assert.NoError(check, model.DB.First(&current, user.Id).Error) {
-			assert.Equal(check, cost(8)+cost(5), user.Quota-current.Quota)
-		}
-	}, time.Second, time.Millisecond)
+	const request = `{"model":"magi-2","prompt":"waves","duration":4,"ratio":"16:9","generate_audio":false}`
+	previousRetries := common.RetryTimes
+	common.RetryTimes = 2
+	t.Cleanup(func() { common.RetryTimes = previousRetries })
+	for _, tc := range []struct {
+		name     string
+		upstream int
+		body     string
+		status   int
+		attempts int
+	}{
+		{"disconnect", 0, "", http.StatusInternalServerError, 1},
+		{"unavailable", http.StatusServiceUnavailable, `{"error":{"code":"ServiceUnavailable"}}`, http.StatusServiceUnavailable, 1},
+		{"missing task ID", http.StatusOK, `{"id":""}`, http.StatusBadGateway, 1},
+		{"invalid key", http.StatusUnauthorized, `{"error":{"code":"AuthenticationError","message":"Invalid API key"}}`, http.StatusUnauthorized, 3},
+		{"rate limited", http.StatusTooManyRequests, `{"error":{"code":"RateLimitExceeded"}}`, http.StatusTooManyRequests, 3},
+	} {
+		submitStatus, submitBody = tc.upstream, tc.body
+		before := submitted
+		send(jsonRequest(request), tc.status)
+		assert.Equal(t, tc.attempts, submitted-before, tc.name)
+		// Submission failures refund the wallet asynchronously.
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			var current model.User
+			if assert.NoError(check, model.DB.First(&current, user.Id).Error) {
+				assert.Equal(check, cost(8)+cost(5), user.Quota-current.Quota, tc.name)
+			}
+		}, time.Second, time.Millisecond)
+	}
+
+	submitStatus, submitBody = http.StatusOK, fmt.Sprintf(`{"id":%q}`, privateID)
+	path = submit(jsonRequest(strings.Replace(request, "magi-2", "video-alias", 1)))
+	assert.Equal(t, cost(8)+cost(5)+cost(4), spent())
+	result = fmt.Sprintf(`{"status":"succeeded","duration":4,"content":{"video_url":%q}}`, cdn)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	aliasStatus := status()
+	assert.Contains(t, aliasStatus, `"status":"completed"`)
+	assert.Contains(t, aliasStatus, `"model":"video-alias"`)
+	assert.Equal(t, cost(8)+cost(5)+cost(4), spent())
 }
