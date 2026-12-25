@@ -431,6 +431,7 @@ func TestSandAIVideoRelay(t *testing.T) {
 	const cdn = "https://93.184.216.34/video.mp4?signature=fresh"
 	var expected, result string
 	var submitted, queries int
+	var disconnectNext bool
 	submitStatus, submitBody := http.StatusOK, fmt.Sprintf(`{"id":%q}`, privateID)
 	transport := speakerTransport(func(r *http.Request) (*http.Response, error) {
 		status, mime, payload := http.StatusOK, "application/json", ""
@@ -442,7 +443,8 @@ func TestSandAIVideoRelay(t *testing.T) {
 			body, err := io.ReadAll(r.Body)
 			assert.NoError(t, err)
 			assert.JSONEq(t, expected, string(body))
-			if submitStatus == 0 {
+			if disconnectNext {
+				disconnectNext = false
 				return nil, io.ErrUnexpectedEOF
 			}
 			status, payload = submitStatus, submitBody
@@ -588,9 +590,9 @@ func TestSandAIVideoRelay(t *testing.T) {
 		status   int
 		attempts int
 	}{
-		{"disconnect", 0, "", http.StatusInternalServerError, 1},
-		{"unavailable", http.StatusServiceUnavailable, `{"error":{"code":"ServiceUnavailable"}}`, http.StatusServiceUnavailable, 1},
-		{"missing task ID", http.StatusOK, `{"id":""}`, http.StatusBadGateway, 1},
+		{"unavailable", http.StatusServiceUnavailable, `{"error":{"code":"ServiceUnavailable"}}`, http.StatusServiceUnavailable, 3},
+		{"missing task ID", http.StatusOK, `{"id":""}`, http.StatusBadGateway, 3},
+		{"gateway timeout", http.StatusGatewayTimeout, `{"error":{"code":"GatewayTimeout"}}`, http.StatusGatewayTimeout, 1},
 		{"invalid key", http.StatusUnauthorized, `{"error":{"code":"AuthenticationError","message":"Invalid API key"}}`, http.StatusUnauthorized, 3},
 		{"rate limited", http.StatusTooManyRequests, `{"error":{"code":"RateLimitExceeded"}}`, http.StatusTooManyRequests, 3},
 	} {
@@ -608,7 +610,11 @@ func TestSandAIVideoRelay(t *testing.T) {
 	}
 
 	submitStatus, submitBody = http.StatusOK, fmt.Sprintf(`{"id":%q}`, privateID)
+	// Losing the first reply should retry the mapped request and charge the wallet once.
+	disconnectNext = true
+	beforeSubmit := submitted
 	path = submit(jsonRequest(strings.Replace(request, "magi-2", "video-alias", 1)))
+	assert.Equal(t, 2, submitted-beforeSubmit)
 	assert.Equal(t, cost(8)+cost(5)+cost(4), spent())
 	result = fmt.Sprintf(`{"status":"succeeded","duration":4,"content":{"video_url":%q}}`, cdn)
 	service.RunTaskPollingOnce(t.Context(), nil)

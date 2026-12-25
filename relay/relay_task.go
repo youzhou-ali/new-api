@@ -197,7 +197,7 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 估算计费(EstimateBilling) → 计算价格 → 预扣费（重试时补足差额）→
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
-func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmitResult, submitErr *dto.TaskError) {
+func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
 	info.InitChannelMeta(c)
 
 	// 1. 确定 platform → 创建适配器 → 验证请求
@@ -349,15 +349,6 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmit
 	}
 
 	// 9. 发送请求
-	// Sand AI creates are non-idempotent. A lost connection, a 5xx or an
-	// unreadable success response can hide an already billable task.
-	if pluginKey == "sandai" {
-		defer func() {
-			if submitErr != nil && submitErr.StatusCode/100 == 5 {
-				submitErr.NoRetry = true
-			}
-		}()
-	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		failure := service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)

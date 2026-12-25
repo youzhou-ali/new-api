@@ -51,7 +51,7 @@ curl --fail-with-body --silent --show-error \
   "${RELAY_BASE_URL}/v1/videos" > task.json
 ```
 
-按[轮询和下载](#轮询和下载)取成片。单条创建不保证幂等。提交时若断连、上游返回 `5xx` 或成功响应缺少有效任务 ID，本版中转站会停止自动重试。仅向旧版上传插件无法启用这项保护。调用方遇到这些情况也不要自动重发，已有任务 ID 时直接查询原任务。
+按[轮询和下载](#轮询和下载)取成片。中转站沿用视频任务的统一重试策略，遇到断连、上游返回 `503` 或成功响应缺少有效任务 ID 时，可能再次提交。[Sand AI 单条创建不保证幂等](https://platform.sandai.cn/docs/limits/)。如果上游已受理前一次请求，重试可能导致重复生成和计费。调用方在状态不明时请勿再次提交，已有任务 ID 时直接查询原任务。
 
 - 按[官方限速说明](https://platform.sandai.cn/docs/limits/)，同一组织的所有密钥默认共享每 60 秒 20 次的生成任务查询额度。后台逐任务轮询和下载链接临近一小时有效期时的刷新都会消耗这份额度。高并发时请限制在途任务数或申请提额。
 - `ratio` 默认 `adaptive`，也可选 `21:9`、`16:9`、`4:3`、`1:1`、`3:4` 或 `9:16`。首帧用 `input_reference`，可在 `metadata.content` 加一张 `last_frame`。普通参考图、视频、音频可混用，与首尾帧互斥。素材使用 HTTPS 直链，图片和音频也支持 data URL。表单请求用 `metadata_json` 传 JSON 字符串。各项格式见[方舟兼容接口](https://platform.sandai.cn/docs/ark-generations/)。
