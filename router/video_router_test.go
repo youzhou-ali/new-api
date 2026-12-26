@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -646,6 +647,15 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const officialURL = "https://ark.example.com"
 	const seed20 = "doubao-seedance-2-0-260128"
 	const seed25 = "doubao-seedance-2-5-260628"
+	// The built-in personal plugin never inherits a model-level expression.
+	// Its presence must not change which official prices an admin can save.
+	for _, name := range []string{seed20, seed25} {
+		assert.NoError(t, model.ValidateModelPricing(name, model.PricingValues{"billing_setting.billing_expr": `u("tokens")`}))
+		assert.ErrorContains(t, model.ValidateModelPricing(name, model.PricingValues{"billing_setting.billing_expr": `u("unknown")`}), "not declared")
+	}
+	prevAddress := system_setting.TaskPublicAddress
+	system_setting.TaskPublicAddress = "https://relay.example.com"
+	t.Cleanup(func() { system_setting.TaskPublicAddress = prevAddress })
 	t.Setenv("JIMENG_CLI_URL", privateURL)
 	t.Setenv("JIMENG_CLI_TOKEN_ID", "41")
 	for i, p := range []string{service.JimengCLI, "doubao"} {
@@ -668,18 +678,22 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		variants["doubao::"+name] = `tier("official", 0.01)`
 	}
 	prevHandler, prevAdaptor, limit := service.JimengOfficialHandler, service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	prevTimeout := constant.TaskTimeoutMinutes
+	constant.TaskTimeoutMinutes = 60
 	service.JimengOfficialHandler = NewJimengOfficialHandler()
 	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
 	constant.TaskQueryLimit = 10
 	t.Cleanup(func() {
 		service.JimengOfficialHandler, service.GetTaskAdaptorFunc, constant.TaskQueryLimit = prevHandler, prevAdaptor, limit
+		constant.TaskTimeoutMinutes = prevTimeout
 		pricing(original)
 		model.InitChannelCache()
 	})
-	var staged, claimed, official int
+	var staged, claimed, official, polls int
 	var originalBody, officialBody string
 	fallback := false
 	lostReceipt := true
+	failOfficial := false
 	transport := speakerTransport(func(req *http.Request) (*http.Response, error) {
 		path := req.URL.Path
 		mime, body, code := "application/json", "", http.StatusOK
@@ -695,6 +709,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 			case req.Method == "GET" && len(parts) == 3:
 				body = fmt.Sprintf(`{"id":%q,"status":"staged"}`, parts[2])
 			case strings.HasSuffix(path, "/poll"):
+				polls++
 				state := "succeeded"
 				if fallback {
 					state = "fallback"
@@ -724,6 +739,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 				assert.NoError(t, err)
 				officialBody = string(data)
 				body = fmt.Sprintf(`{"id":"vendor-%d"}`, official)
+			} else if failOfficial {
+				body = `{"status":"failed","error":{"code":"ServiceError","message":"technical failure"}}`
 			} else {
 				body = `{"status":"succeeded","duration":6,"resolution":"1080p","content":{"video_url":"https://93.184.216.34/official.mp4"}}`
 			}
@@ -786,12 +803,31 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Zero(t, official)
 	fallback = true
 	parent := submit("owner", strings.Replace(text, seed20, seed25, 1))
+	stagedParent, found, err := model.GetByTaskId(user.Id, parent)
+	require.NoError(t, err)
+	require.True(t, found)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	require.Equal(t, 1, official)
+	// Simulate a crash after child creation and an offline bridge. A final
+	// parent poll must not depend on the old channel or its persisted reply.
+	stagedParent.SubmitTime = time.Now().Add(-96 * time.Hour).Unix()
+	require.NoError(t, stagedParent.Update())
+	constant.TaskQueryLimit = 1
+	t.Setenv("JIMENG_CLI_URL", "")
 	for range 4 {
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
+	t.Setenv("JIMENG_CLI_URL", privateURL)
+	constant.TaskQueryLimit = 10
+	assert.Equal(t, 2, polls)
 	assert.Equal(t, 1, claimed)
 	assert.Equal(t, 1, official)
+	completed := send("owner", "/v1/videos/"+parent, "", 200)
+	assert.Contains(t, completed, `"status":"completed"`)
+	assert.Contains(t, completed, `"seconds":"6"`)
+	assert.NotContains(t, completed, "official.mp4")
 	assert.Equal(t, "official-video", send("owner", "/v1/videos/"+parent+"/content", "", 200))
+	send("sibling", "/v1/videos/"+parent+"/content", "", 404)
 	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16"}`, officialBody)
 	task, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
@@ -806,7 +842,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	require.NoError(t, model.DB.First(&balance, user.Id).Error)
 	assert.Equal(t, user.Quota-child.Quota, balance.Quota)
 	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(child.TaskID, "task_"), "", 404)
-	submit("sibling", text)
+	publicVideo := submit("sibling", text)
 	direct := submit("owner", strings.Replace(text, `"ratio":"9:16"`, `"ratio":"9:16","seed":0,"generate_audio":false`, 1))
 	send("sibling", "/v1/videos/"+direct, "", 400)
 	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(direct, "task_"), "", 404)
@@ -815,13 +851,56 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Equal(t, 2, staged)
 	assert.Equal(t, 3, official)
 
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.Contains(t, send("sibling", "/v1/tasks/"+publicVideo+"/artifacts", "", 200), "?access=")
+	artifact := "/v1/tasks/" + direct + "/artifacts"
+	content := artifact + "/video/content"
+	projected := send("owner", artifact, "", 200)
+	assert.Contains(t, projected, "https://relay.example.com"+content)
+	assert.NotContains(t, projected, "?access=")
+	response := send("owner", "/v1/responses/resp_"+strings.TrimPrefix(direct, "task_"), "", 200)
+	assert.Contains(t, response, "https://relay.example.com"+content)
+	assert.NotContains(t, response, "?access=")
+	assert.Equal(t, "official-video", send("owner", content, "", 200))
+	send("sibling", content, "", 404)
+	send("sibling", artifact, "", 404)
+	signature, err := service.IssueTaskArtifactAccess(direct, "video")
+	require.NoError(t, err)
+	send("sibling", content+"?access="+signature, "", 404)
+	// The official API leaves an omitted ratio to the model. In particular
+	// text and reference requests must not become fixed landscape requests.
+	for _, name := range []string{seed20, seed25} {
+		body := strings.Replace(text, seed20, name, 1)
+		submit("owner", strings.Replace(body, `"ratio":"9:16"`, `"content":[{"type":"image_url","role":"reference_image","image_url":{"url":"https://cdn.example.org/portrait.png"}}]`, 1))
+		assert.NotContains(t, officialBody, `"ratio"`)
+		assert.Contains(t, officialBody, "portrait.png")
+	}
+	assert.Equal(t, 5, official)
+	assert.Equal(t, 2, staged)
+
 	// A response from another task cannot authorize a paid submission, even
 	// when the model and credentials match the original request.
 	wrong := submit("owner", text)
 	originalBody = strings.Replace(originalBody, "water", "different", 1)
 	service.RunTaskPollingOnce(t.Context(), nil)
 	assert.Contains(t, send("owner", "/v1/videos/"+wrong, "", 200), `"status":"failed"`)
-	assert.Equal(t, 3, official)
+	assert.Equal(t, 5, official)
+	// Only the official child refunds a failed fallback. Remove the bridge
+	// while it is running and ensure recovery does not resubmit either leg.
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	beforeFailure := balance.Quota
+	failOfficial = true
+	rejected := submit("owner", text)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	require.Equal(t, 6, official)
+	t.Setenv("JIMENG_CLI_URL", "")
+	for range 3 {
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
+	t.Setenv("JIMENG_CLI_URL", privateURL)
+	assert.Contains(t, send("owner", "/v1/videos/"+rejected, "", 200), `"status":"failed"`)
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	assert.Equal(t, beforeFailure, balance.Quota)
 	expired := submit("owner", text)
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 41).Update("expired_time", time.Now().Unix()-5).Error)
 	service.RunTaskPollingOnce(t.Context(), nil)
@@ -829,5 +908,5 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), failed.Status)
-	assert.Equal(t, 3, official)
+	assert.Equal(t, 6, official)
 }

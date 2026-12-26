@@ -7,6 +7,7 @@ const SeedAudio15Model = "doubao-seed-audio-1-5-261128"
 const (
 	TaskPlatformSuno       TaskPlatform = "suno"
 	TaskPlatformMidjourney              = "mj"
+	TaskPlatformJimengCLI               = "jimeng-cli"
 )
 
 const (

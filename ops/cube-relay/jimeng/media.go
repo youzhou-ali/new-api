@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -69,6 +70,9 @@ func (r *request) spec() (model, mode string, ok bool) {
 		return
 	}
 	refs := r.Metadata.Content
+	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
+		return
+	}
 	if r.Seconds < 4 || r.Seconds > duration || !slices.Contains([]string{"480p", "720p", "1080p", "4k"}, r.Size) ||
 		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, r.Metadata.Ratio) ||
 		(r.Metadata.Audio != nil && !*r.Metadata.Audio) || len(refs) > total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > promptLimit {
@@ -190,6 +194,13 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 	}
 	mime := http.DetectContentType(header)
 	ext := map[string]string{"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4", "video/webm": "webm", "audio/wave": "wav", "audio/mpeg": "mp3"}[mime]
+	// Go's MP4 sniffer does not recognize the QuickTime major brand.
+	if kind == "video" && string(header[4:12]) == "ftypqt  " {
+		size := binary.BigEndian.Uint32(header)
+		if size >= 16 && size <= uint32(len(header)) && size%4 == 0 {
+			mime, ext = "video/quicktime", "mov"
+		}
+	}
 	if kind == "audio" && header[0] == 0xff && header[1]&0xe0 == 0xe0 {
 		mime = "audio/mpeg"
 		ext = "mp3"

@@ -103,8 +103,12 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		return
 	}
 	items := make([]taskArtifactResponse, 0, len(artifacts))
+	contentURLFor := service.BuildTaskArtifactContentURL
+	if !service.TaskTokenAllowed(task, 0) {
+		contentURLFor = service.BuildTokenTaskArtifactContentURL
+	}
 	for _, artifact := range artifacts {
-		contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
+		contentURL, buildErr := contentURLFor(task.TaskID, artifact.Key)
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
@@ -121,7 +125,7 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		response["legacy_audio_clips"] = legacySunoAudioClips(task.Data)
 	}
 	if legacyVideoAvailable(task) {
-		legacyContentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, "video")
+		legacyContentURL, buildErr := contentURLFor(task.TaskID, "video")
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return

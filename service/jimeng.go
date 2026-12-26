@@ -16,12 +16,13 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
 )
 
-const JimengCLI = "jimeng-cli"
+const JimengCLI = constant.TaskPlatformJimengCLI
 const officialPrefix = "task_jm_"
 
 // The bridge must be configured independently of channel data. Never allow a
@@ -230,11 +231,38 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 			return nil
 		}
 	}
+	projectOfficialStatus(child, result)
+	return nil
+}
+
+func projectOfficialStatus(child *model.Task, result *relaycommon.TaskInfo) {
 	result.Status = string(child.Status)
 	if child.Status == model.TaskStatusNotStart || child.Status == model.TaskStatusSubmitted {
 		result.Status = model.TaskStatusInProgress
 	}
 	result.Progress = child.Progress
 	result.Reason = child.FailReason
-	return nil
+}
+
+// A paid child is authoritative even if the relay crashed before storing the
+// fallback response or the original bridge has since been decommissioned.
+// Never copy its upstream URL, credentials or usage into the free parent.
+func followJimengOfficial(ctx context.Context, parent, child *model.Task) {
+	var projection struct {
+		Status     string `json:"status"`
+		Duration   int    `json:"duration,omitempty"`
+		Resolution string `json:"resolution,omitempty"`
+	}
+	_ = common.Unmarshal(parent.Data, &projection)
+	if child.Status == model.TaskStatusSuccess {
+		_ = common.Unmarshal(child.Data, &projection)
+	}
+	projection.Status = "fallback"
+	data, err := common.Marshal(projection)
+	if err != nil {
+		return
+	}
+	result := &relaycommon.TaskInfo{}
+	projectOfficialStatus(child, result)
+	applyVideoTaskResult(ctx, GetTaskAdaptorFunc(JimengCLI), parent, result, data)
 }

@@ -30,7 +30,7 @@ function object(value, allowed) {
 }
 
 function reference(value) {
-  check(typeof value === "string" && (/^https:\/\//i.test(value) || /^data:(image\/(jpeg|png|webp)|audio\/(wav|wave|x-wav|mp3|mpeg)|video\/(mp4|webm));base64,/.test(value)));
+  check(typeof value === "string" && (/^https:\/\//i.test(value) || /^data:(image\/(jpeg|png|webp)|audio\/(wav|wave|x-wav|mp3|mpeg)|video\/(mp4|webm|quicktime));base64,/.test(value)));
   return value;
 }
 
@@ -102,6 +102,9 @@ function decodeRequest(ctx) {
     refs.push(item);
   }
   const v2 = MODELS[ctx.model] === 15;
+  // Ark defaults to adaptive. Canvas follows a first frame, but cannot
+  // promise adaptive framing for text or multimodal references.
+  check(ratio !== undefined || refs[0]?.role === "first_frame");
   check(refs.length <= (v2 ? 12 : 50) && counts.image_url <= (v2 ? 9 : 30) &&
     counts.audio_url <= (v2 ? 3 : 10) && counts.video_url <= (v2 ? 3 : 10));
   check(!v2 || !counts.audio_url || counts.video_url || counts.image_url);

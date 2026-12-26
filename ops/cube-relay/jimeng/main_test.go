@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"net/netip"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,7 +87,14 @@ shift 3
 case "$1 $2" in
  "auth account") data='{"userId":17,"availableCredits":"1000"}';;
  "node create") data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"t2v","durationSeconds":5,"ratio":"16:9","resolution":"720p","outputCount":1}}}';;
- "node quote") data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}';;
+ "node quote")
+   # A transient quote failure before generation is safe to retry.
+   if [ ! -f "$(dirname "$0")/quoted" ]; then
+     touch "$(dirname "$0")/quoted"
+     echo '{"ok":false,"error":{"code":502}}'
+     exit 1
+   fi
+   data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}' ;;
  "node confirm") data='{"creditCeiling":30,"creditConfirmationToken":"private"}';;
  "node run") echo run >> "$(dirname "$0")/runs"; exit 1;;
  "operation status") data='{"state":"failed","resources":[{"state":"failed","serviceCode":20057}]}';;
@@ -136,6 +145,13 @@ func TestModelAndMediaBoundaries(t *testing.T) {
 	assert.True(t, publicIP(netip.MustParseAddr("8.8.8.8")))
 	var req request
 	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	req.Metadata.Ratio = ""
+	_, _, valid := req.spec()
+	assert.False(t, valid, "no implicit landscape default")
+	req.Metadata.Content = []material{{Type: "image_url", Role: "first_frame", Image: &source{URL: "https://cdn.example.org/frame.png"}}}
+	_, _, valid = req.spec()
+	assert.True(t, valid)
+	req.Metadata.Ratio = "16:9"
 	ref := &source{URL: "data:audio/wav;base64,AA=="}
 	req.Metadata.Content = []material{{Type: "audio_url", Role: "reference_audio", Audio: ref}}
 	_, _, ok := req.spec()
@@ -153,6 +169,145 @@ func TestModelAndMediaBoundaries(t *testing.T) {
 		j.reject(code)
 		assert.Equal(t, code >= 500 && code <= 504, j.Status == "fallback")
 	}
+}
+
+func TestQuickTimeReference(t *testing.T) {
+	// QuickTime brand from a MOV produced by ffmpeg. The HTTPS and inline
+	// paths share the same byte check and cannot rely on a filename or MIME.
+	header := "\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "
+	for _, brand := range []string{header, strings.Replace(header, "qt  ", "bad!", 1)} {
+		data := []byte(brand + strings.Repeat("x", 1024))
+		ref := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/quicktime;base64," + base64.StdEncoding.EncodeToString(data)}}
+		path, err := sourceFile(t.Context(), ref, t.TempDir(), 0, model25)
+		if brand != header {
+			assert.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		assert.True(t, strings.HasSuffix(path, ".mov"))
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, data, got)
+	}
+}
+
+func TestInconclusiveJobsReleaseSlotsAfterRestart(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2 $3" in
+  "operation status missing") exit 1;;
+  "operation status done") echo '{"ok":true,"data":{"state":"succeeded","resources":[{"resourceId":"r","state":"succeeded"}]}}';;
+  "resource get "*) echo '{"ok":true,"data":{"status":"success","creditsAmount":9}}';;
+  "resource download "*) exit 1;;
+  "auth account "*) echo '{"ok":true,"data":{"userId":19}}';;
+  *) echo unexpected >> "$(dirname "$0")/unexpected"; exit 1;;
+esac
+`), 0700))
+	ready := func() int {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/ready", nil))
+		return w.Code
+	}
+	ids := []string{testID + "a", testID + "b"}
+	for i, id := range ids {
+		require.NoError(t, s.save(job{result: result{ID: id, Status: "running"}, Submit: []string{"missing", "done"}[i],
+			Created: time.Now().Unix(), Day: today(), Reserved: 10}))
+	}
+	require.NoError(t, s.step())
+	assert.Equal(t, 503, ready())
+	require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+	require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+	for _, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		require.Equal(t, "running", j.Status)
+		// Advance only the persisted observation clock.
+		j.UnconfirmedSince = time.Now().Add(-16 * time.Minute).Unix()
+		require.NoError(t, s.save(j))
+	}
+	restarted, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	restarted.binary, restarted.owner = s.binary, s.owner
+	s = restarted
+	require.NoError(t, s.step())
+	assert.Equal(t, 204, ready())
+	queued, err := s.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, "owner_mismatch", queued.Reason, "new work can proceed, but an unexpected account cannot generate")
+	assert.Equal(t, "failed", queued.Status)
+	for i, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", j.Status)
+		assert.Equal(t, []string{"submission_unconfirmed", "download_failed"}[i], j.Reason)
+		assert.Equal(t, int64(10), j.Reserved)
+		assert.NotEmpty(t, j.Submit)
+		if i == 1 {
+			require.NotNil(t, j.Spent)
+			assert.Equal(t, int64(9), *j.Spent)
+		}
+	}
+	assert.NoFileExists(t, s.dir+"/unexpected")
+}
+
+func TestDraftFailuresBeforeGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		code, status, reason string
+		attempts             int
+	}{
+		{"503", "fallback", "technical_failure", 2},
+		{"40001", "failed", "draft_failed", 1},
+		{"403", "failed", "draft_failed", 1},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/test-cli"
+			cli := `#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account") echo '{"ok":true,"data":{"userId":17,"availableCredits":"1000"}}';;
+  "node create") echo "$@" >> "$(dirname "$0")/drafts"; echo '{"ok":false,"error":{"code":` + tc.code + `}}'; exit 1;;
+  *) echo unexpected >> "$(dirname "$0")/unexpected"; exit 1;;
+esac
+`
+			require.NoError(t, os.WriteFile(s.binary, []byte(cli), 0700))
+			require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+			require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+			require.NoError(t, s.step())
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, j.Status)
+			assert.Equal(t, tc.reason, j.Reason)
+			log, err := os.ReadFile(s.dir + "/drafts")
+			require.NoError(t, err)
+			attempts := strings.Split(strings.TrimSpace(string(log)), "\n")
+			require.Len(t, attempts, tc.attempts)
+			assert.Equal(t, attempts[0], attempts[len(attempts)-1])
+			assert.Contains(t, attempts[0], "--update-id")
+			assert.NoFileExists(t, s.dir+"/unexpected")
+		})
+	}
+}
+
+func TestConfirmationOutageDoesNotRunNode(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+echo "$1 $2" >> "$(dirname "$0")/attempts"
+echo '{"ok":false,"error":{"code":504}}'
+exit 1
+`), 0700))
+	j := job{result: result{ID: testID}, Node: "n", Reserved: 30}
+	s.run(&j)
+	assert.Equal(t, "fallback", j.Status)
+	assert.Equal(t, "technical_failure", j.Reason)
+	assert.Zero(t, j.Reserved)
+	calls, err := os.ReadFile(s.dir + "/attempts")
+	require.NoError(t, err)
+	assert.Equal(t, "node confirm\nnode confirm\n", string(calls))
 }
 
 func TestDownloadRequiresCompleteMedia(t *testing.T) {

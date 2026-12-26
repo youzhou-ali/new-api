@@ -83,6 +83,13 @@ func sweepTimedOutTasks(ctx context.Context) {
 	timedOutCount := 0
 
 	for _, task := range tasks {
+		// A fallback can start later than its parent. Only the paid child
+		// should time out, and the parent will mirror that terminal state.
+		if task.Platform == JimengCLI {
+			if _, found, err := JimengOfficialTask(task); found || err != nil {
+				continue
+			}
+		}
 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff
 
 		oldStatus := task.Status
@@ -145,7 +152,33 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
 	summary.UnfinishedTasks = len(allTasks)
 	platformTask := make(map[constant.TaskPlatform][]*model.Task)
+	scheduledChildren := make(map[int64]bool)
 	for _, t := range allTasks {
+		if ctx.Err() != nil {
+			break
+		}
+		if t.Platform == JimengCLI {
+			child, found, err := JimengOfficialTask(t)
+			if err != nil {
+				logger.LogError(ctx, common.LogText("Failed to update video task %s: %s", t.TaskID, err.Error()))
+				continue
+			}
+			if found {
+				followJimengOfficial(ctx, t, child)
+				if child.Status == model.TaskStatusSuccess || child.Status == model.TaskStatusFailure {
+					continue
+				}
+				// The oldest-first query can be full of parents. Use the
+				// parent's slot to advance its child even with a batch of one.
+				t = child
+			}
+		}
+		if t.Platform == "doubao" && strings.HasPrefix(t.TaskID, officialPrefix) {
+			if scheduledChildren[t.ID] {
+				continue
+			}
+			scheduledChildren[t.ID] = true
+		}
 		platformTask[t.Platform] = append(platformTask[t.Platform], t)
 	}
 
@@ -544,7 +577,6 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		taskResult.Url = t.GetResultURL()
 		taskResult.Progress = t.Progress
 		taskResult.Reason = t.FailReason
-		task.Data = t.Data
 	} else if taskResult, err = adaptor.ParseTaskResult(task, resp, responseBody); err != nil {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
 	}
@@ -564,6 +596,13 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 
+	applyVideoTaskResult(ctx, adaptor, task, taskResult, responseBody)
+	return nil
+}
+
+func applyVideoTaskResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo, responseBody []byte) {
+	snap := task.Snapshot()
+	parsedStatus := model.TaskStatus(taskResult.Status)
 	task.Data = redactVideoResponseBody(responseBody)
 	if len(taskResult.PluginState) > 0 {
 		task.PrivateData.PluginState = taskResult.PluginState
@@ -603,7 +642,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		}
 		shouldFinalizeBilling = true
 	case model.TaskStatusFailure:
-		logger.LogJson(ctx, common.LogText("Task %s failed", taskId), task)
+		logger.LogJson(ctx, common.LogText("Task %s failed", task.GetUpstreamTaskID()), task)
 		task.Status = model.TaskStatusFailure
 		task.Progress = taskcommon.ProgressComplete
 		if task.FinishTime == 0 {
@@ -640,8 +679,6 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if shouldFinalizeBilling {
 		finalizeTerminalTask(ctx, adaptor, task, taskResult)
 	}
-
-	return nil
 }
 
 // finalizeTerminalTask 终态统一收尾（状态 CAS 赢家调用，恰好一次）：采样 + 结算 + 失败兜底退款。

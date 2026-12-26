@@ -1195,6 +1195,9 @@ func taskPluginProtocolRendererContext(
 		return nil, errors.New("task artifact projection is unavailable")
 	}
 
+	if !service.TaskTokenAllowed(task, 0) {
+		artifactContentURL = service.BuildTokenTaskArtifactContentURL
+	}
 	rendererArtifacts := make(map[string]any, len(artifacts))
 	for _, artifact := range artifacts {
 		contentURL, buildErr := artifactContentURL(task.TaskID, artifact.Key)

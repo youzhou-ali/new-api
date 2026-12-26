@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,8 @@ type receipt struct {
 	}
 }
 
+const cliTimeout = -2
+
 func (s *server) call(args ...string) (receipt, int) {
 	var reply struct {
 		OK    bool
@@ -60,6 +63,9 @@ func (s *server) call(args ...string) (receipt, int) {
 	cmd := exec.CommandContext(ctx, s.binary, append([]string{"--format", "json", "--non-interactive"}, args...)...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "DREAMINA_CANVAS_NO_UPDATE_NOTIFIER=1", "DREAMINA_CANVAS_STATE_DIR=" + os.Getenv("DREAMINA_CANVAS_STATE_DIR")}
 	b, err := cmd.Output()
+	if ctx.Err() == context.DeadlineExceeded && s.ctx.Err() == nil {
+		return receipt{}, cliTimeout
+	}
 	if e, ok := err.(*exec.ExitError); ok && len(b) == 0 {
 		b = e.Stderr
 	}
@@ -72,10 +78,31 @@ func (s *server) call(args ...string) (receipt, int) {
 	return reply.Data, 0
 }
 func nonzero(code int) int {
-	if code == 0 {
+	if code <= 0 {
 		return -1
 	}
 	return code
+}
+
+func technicalFailure(code int) bool {
+	return code == 500 || code == 502 || code == 503 || code == 504
+}
+
+// Only steps that cannot generate media may retry. Uploads and draft writes
+// reuse the same operation IDs. Unknown and business errors fail closed.
+func (s *server) preflight(args ...string) (receipt, int) {
+	r, code := s.call(args...)
+	if s.ctx.Err() == nil && (technicalFailure(code) || code == cliTimeout) {
+		return s.call(args...)
+	}
+	return r, code
+}
+
+func preflightFailure(code int, reason string) string {
+	if technicalFailure(code) || code == cliTimeout {
+		return "technical_failure"
+	}
+	return reason
 }
 
 // prepare creates an inert draft. Only run(), after the durable reservation,
@@ -85,7 +112,7 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	if !ok {
 		return receipt{}, "invalid_request"
 	}
-	account, code := s.call("auth", "account")
+	account, code := s.preflight("auth", "account")
 	if code != 0 || account.UserID == "" {
 		return receipt{}, "login_unavailable"
 	}
@@ -98,12 +125,19 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	}
 	defer os.RemoveAll(dir)
 	ratio := r.Metadata.Ratio
-	if ratio == "" {
-		ratio = "16:9"
+	// The CLI requires node_ followed by ten lowercase Crockford digits.
+	nodeID := make([]byte, 10)
+	rand.Read(nodeID)
+	for i, b := range nodeID {
+		nodeID[i] = "0123456789abcdefghjkmnpqrstvwxyz"[b&31]
 	}
 	args := []string{"node", "create", "video", "--mode", mode, "--project-id", s.project, "--title", "Cube · " + id,
-		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", r.Size, "--ratio", ratio,
+		"--node-id", "node_" + string(nodeID), "--update-id", newUUID(),
+		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", r.Size,
 		"--prompt=" + strings.ReplaceAll(r.Prompt, "{{", `\{{`)}
+	if ratio != "" {
+		args = append(args, "--ratio", ratio)
+	}
 	var ids []string
 	for i, m := range r.Metadata.Content {
 		kind, _ := m.media()
@@ -111,16 +145,16 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		if err != nil {
 			return receipt{}, "invalid_media"
 		}
-		up, c := s.call("resource", "upload", "--project-id", s.project, "--type", kind, "--file", path)
+		up, c := s.preflight("resource", "upload", "--project-id", s.project, "--type", kind, "--file", path, "--resource-id", newUUID())
 		if c != 0 || up.ResourceID == "" {
-			return receipt{}, "upload_failed"
+			return receipt{}, preflightFailure(c, "upload_failed")
 		}
 		// Canvas follows the first frame even when its draft reports the
 		// requested ratio. Never silently turn a portrait request into landscape.
 		if m.Role == "first_frame" && r.Metadata.Ratio != "" {
-			src, code := s.call("resource", "get", "--resource-id", up.ResourceID, "--project-id", s.project)
+			src, code := s.preflight("resource", "get", "--resource-id", up.ResourceID, "--project-id", s.project)
 			if code != 0 || src.Image.Width < 1 || src.Image.Height < 1 {
-				return receipt{}, "invalid_media"
+				return receipt{}, preflightFailure(code, "invalid_media")
 			}
 			w, h, _ := strings.Cut(ratio, ":")
 			rw, _ := strconv.Atoi(w)
@@ -132,12 +166,12 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		ids = append(ids, up.ResourceID)
 		args = append(args, "--ref", "res:"+up.ResourceID)
 	}
-	draft, c := s.call(args...)
+	draft, c := s.preflight(args...)
 	if c != 0 || draft.Node.NodeID == "" {
-		return receipt{}, "draft_failed"
+		return receipt{}, preflightFailure(c, "draft_failed")
 	}
 	g := draft.Node.Generation
-	if g.Model != model || g.Mode != mode || g.Ratio != ratio || g.DurationSeconds != r.Seconds || g.Resolution != r.Size || g.OutputCount != 1 || len(g.References) != len(ids) {
+	if g.Model != model || g.Mode != mode || (ratio != "" && g.Ratio != ratio) || g.DurationSeconds != r.Seconds || g.Resolution != r.Size || g.OutputCount != 1 || len(g.References) != len(ids) {
 		return receipt{}, "draft_mismatch"
 	}
 	for i, ref := range g.References {
@@ -146,9 +180,9 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		}
 	}
 	node := draft.Node.NodeID
-	q, c := s.call("node", "quote", "--project-id", s.project, "--node-id", node)
+	q, c := s.preflight("node", "quote", "--project-id", s.project, "--node-id", node)
 	if c != 0 {
-		return receipt{}, "quote_failed"
+		return receipt{}, preflightFailure(c, "quote_failed")
 	}
 	if q.Subject.Kind != "personal" || q.Subject.UserID != account.UserID.String() {
 		return receipt{}, "owner_mismatch"
@@ -168,14 +202,19 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 }
 
 func (s *server) run(j *job) {
-	args := []string{"--project-id", s.project, "--node-id", j.Node}
-	approval, c := s.call(append([]string{"node", "confirm"}, append(args, "--credit-ceiling", strconv.FormatInt(j.Reserved, 10))...)...)
+	approval, c := s.preflight("node", "confirm", "--project-id", s.project, "--node-id", j.Node, "--credit-ceiling", strconv.FormatInt(j.Reserved, 10))
 	if c != 0 || approval.CreditCeiling == nil || *approval.CreditCeiling != j.Reserved || approval.CreditConfirmationToken == "" {
 		j.Reserved = 0
-		j.finish("failed", "confirmation_failed")
+		if technicalFailure(c) || c == cliTimeout {
+			j.finish("fallback", "technical_failure")
+		} else {
+			j.finish("failed", "confirmation_failed")
+		}
 		return
 	}
 	j.Status = "running"
+	j.Started = time.Now().Unix()
+	j.UnconfirmedSince = j.Started
 	if s.save(*j) != nil {
 		j.Reserved = 0
 		j.finish("failed", "storage_error")
@@ -197,7 +236,7 @@ func (j *job) reject(code int) {
 	// Unknown vendor, policy and moderation codes are deliberately excluded.
 	if code == 20057 {
 		j.finish("failed", "invalid_reference_video_resolution")
-	} else if code == 500 || code == 502 || code == 503 || code == 504 {
+	} else if technicalFailure(code) {
 		j.finish("fallback", "technical_failure")
 	} else {
 		j.finish("failed", "generation_rejected")
@@ -206,6 +245,9 @@ func (j *job) reject(code int) {
 }
 
 func (s *server) poll(j *job) {
+	if j.UnconfirmedSince == 0 {
+		j.UnconfirmedSince = time.Now().Unix()
+	}
 	r, c := s.call("operation", "status", j.Submit, "--project-id", s.project)
 	if c != 0 {
 		return
@@ -217,6 +259,9 @@ func (s *server) poll(j *job) {
 	if len(r.Resources) != 1 {
 		if r.State == "failed" {
 			j.finish("failed", "generation_failed")
+		} else if activeState(r.State) {
+			j.UnconfirmedSince = 0
+			j.Reason = ""
 		}
 		return
 	}
@@ -232,8 +277,13 @@ func (s *server) poll(j *job) {
 		return
 	}
 	if res.State != "succeeded" || res.ResourceID == "" {
+		if activeState(res.State) {
+			j.UnconfirmedSince = 0
+			j.Reason = ""
+		}
 		return
 	}
+	j.Resource = res.ResourceID
 	info, c := s.call("resource", "get", "--resource-id", res.ResourceID, "--project-id", s.project)
 	if c != 0 || info.Status != "success" {
 		return
@@ -251,10 +301,19 @@ func (s *server) poll(j *job) {
 		os.Remove(tmp)
 		_, c = s.call("resource", "download", res.ResourceID, "--project-id", s.project, "--output", tmp)
 		if c != 0 || !validMP4(tmp) || os.Rename(tmp, dest) != nil {
+			os.Remove(tmp)
 			return
 		}
 	}
 	j.finish("succeeded", "")
+}
+
+func activeState(state string) bool {
+	switch state {
+	case "queued", "pending", "submitted", "running", "processing", "generating", "in_progress":
+		return true
+	}
+	return false
 }
 
 // The work's creditsAmount is independent of any later refund.

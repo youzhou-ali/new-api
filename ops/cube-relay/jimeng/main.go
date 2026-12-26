@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -35,6 +36,7 @@ type server struct {
 	mu                               sync.Mutex
 	wake                             chan struct{}
 	single, daily                    int64
+	blocked                          atomic.Bool
 }
 
 type result struct {
@@ -48,6 +50,7 @@ type job struct {
 	result
 	Digest, Node, Submit, Resource, Day string
 	Created, Ended                      int64
+	Started, UnconfirmedSince           int64
 	Reserved                            int64
 	Spent                               *int64
 	ServiceCode                         int
@@ -59,6 +62,28 @@ func (j *job) finish(status, reason string) {
 	j.Reason = reason
 	j.Ended = time.Now().Unix()
 }
+
+// Keep the submit ID and reservation for reconciliation. Neither losing the
+// receipt nor failing to download a finished video authorizes another run.
+func (j *job) checkDeadline() {
+	if j.Status != "running" {
+		return
+	}
+	start := j.Started
+	if start == 0 {
+		start = j.Created // Records written before Started was persisted.
+	}
+	if time.Since(time.Unix(start, 0)) < 24*time.Hour &&
+		(j.UnconfirmedSince == 0 || time.Since(time.Unix(j.UnconfirmedSince, 0)) < 15*time.Minute) {
+		return
+	}
+	if j.Resource != "" {
+		j.finish("failed", "download_failed")
+	} else {
+		j.finish("failed", "submission_unconfirmed")
+	}
+}
+
 func (s *server) path(id, suffix string) string { return filepath.Join(s.dir, id+suffix) }
 func atomicWrite(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".write-")
@@ -175,6 +200,10 @@ func reply(w http.ResponseWriter, status int, v any) {
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method == "GET" && r.URL.Path == "/ready" {
+		if s.blocked.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -313,6 +342,14 @@ func (s *server) jobs() ([]job, error) {
 
 func today() string { return time.Now().In(time.FixedZone("CST", 8*3600)).Format(time.DateOnly) }
 
+func newUUID() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
 func (s *server) start(j *job, remaining int64) {
 	b, err := s.payload(j.ID)
 	var r request
@@ -327,7 +364,7 @@ func (s *server) start(j *job, remaining int64) {
 	}
 	if reason != "" {
 		switch reason {
-		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported":
+		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported", "technical_failure":
 			j.finish("fallback", reason)
 		default:
 			j.finish("failed", reason)
@@ -337,11 +374,7 @@ func (s *server) start(j *job, remaining int64) {
 	j.Reserved = *q.TotalMaxCredits
 	j.Day = today()
 	j.Node = q.Items[0].NodeID
-	b = make([]byte, 16)
-	rand.Read(b)
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	j.Submit = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	j.Submit = newUUID()
 	s.run(j)
 }
 
@@ -352,7 +385,7 @@ func (s *server) step() error {
 	if err != nil {
 		return err
 	}
-	running := 0
+	running, stalled := 0, 0
 	remaining := s.daily
 	var next *job
 	for _, j := range jobs {
@@ -378,6 +411,10 @@ func (s *server) step() error {
 		if j.Status == "running" {
 			before := j
 			s.poll(&j)
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			j.checkDeadline()
 			if j != before {
 				if err := s.save(j); err != nil {
 					return err
@@ -385,6 +422,9 @@ func (s *server) step() error {
 			}
 			if j.Status == "running" {
 				running++
+				if j.UnconfirmedSince > 0 {
+					stalled++
+				}
 			}
 		}
 		if j.Day == today() {
@@ -398,8 +438,14 @@ func (s *server) step() error {
 			next = &j
 		}
 	}
+	s.blocked.Store(stalled >= 2)
 	if next != nil && running < 2 {
 		s.start(next, remaining)
+		if s.ctx.Err() != nil {
+			// Either this is still queued, or run persisted the submit ID.
+			// A local shutdown must not become a paid failover.
+			return s.ctx.Err()
+		}
 		if err = s.save(*next); err != nil {
 			return err
 		}
@@ -416,6 +462,7 @@ func (s *server) work() {
 	defer tick.Stop()
 	for {
 		if err := s.step(); err != nil {
+			s.blocked.Store(true)
 			log.Print("worker state unavailable")
 		}
 		select {
@@ -467,6 +514,7 @@ func main() {
 		address = "127.0.0.1:8197"
 	}
 	srv := http.Server{Addr: address, Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, WriteTimeout: 5 * time.Minute, IdleTimeout: time.Minute}
+	s.blocked.Store(true)
 	go s.work()
 	go func() { <-ctx.Done(); srv.Close() }()
 	if err = srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
