@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -225,10 +228,10 @@ func TestVideoProfiles(t *testing.T) {
 func TestReferenceVideoFormats(t *testing.T) {
 	webm := append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 1024)...)
 	clip := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(webm)}}
-	// Only a recognized format outside the model catalogue allows replay.
-	// A bogus header must never trigger a charge.
+	// Neither official provider accepts WebM. Do not reserve a paid replay.
 	_, err := sourceFile(t.Context(), clip, t.TempDir(), 0, "doubao-seedance-2-6-261215")
-	require.ErrorIs(t, err, errReferenceUnsupported)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errReferenceUnsupported)
 	_, err = sourceFile(t.Context(), clip, t.TempDir(), 0, model25)
 	require.NoError(t, err)
 	// QuickTime brand from a MOV produced by ffmpeg. The HTTPS and inline
@@ -248,6 +251,132 @@ func TestReferenceVideoFormats(t *testing.T) {
 		got, err := os.ReadFile(path)
 		require.NoError(t, err)
 		assert.Equal(t, data, got)
+	}
+}
+
+type referenceResponse func(*http.Request) (*http.Response, error)
+
+func (f referenceResponse) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOfficialReferenceReplay(t *testing.T) {
+	private := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "https://127.0.0.1/clip.mp4"}}
+	_, err := sourceFile(t.Context(), private, t.TempDir(), 0, model20)
+	require.ErrorContains(t, err, "private reference address")
+	assert.NotErrorIs(t, err, errReferenceUnsupported)
+
+	// Keep the large input sparse. The bridge must enforce the actual byte
+	// count even when the public HTTPS server sends no Content-Length.
+	dir := t.TempDir()
+	writeClip := func(name, brand string, size int64) {
+		t.Helper()
+		f, err := os.Create(dir + "/" + name)
+		require.NoError(t, err)
+		_, err = f.WriteString("\x00\x00\x00\x14ftyp" + brand + "\x00\x00\x00\x00isom\x00\x00\x00\x08moov")
+		require.NoError(t, err)
+		require.NoError(t, binary.Write(f, binary.BigEndian, uint32(size-28)))
+		_, err = f.WriteString("mdat")
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(size))
+		require.NoError(t, f.Close())
+	}
+	writeClip("large", "mp42", 60<<20)
+	writeClip("movie", "qt  ", 51<<20)
+	writeClip("oversized", "mp42", (200<<20)+1)
+	writeClip("iso", "iso5", 4096)
+	writeClip("broken", "iso5", 4096)
+	require.NoError(t, os.Truncate(dir+"/broken", 2048))
+	images := map[string]string{
+		"gif":       "GIF89a\x90\x01\x90\x01\x00\x00\x00\x2c",
+		"bmp":       "BM\x00\x04\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x10\x00\x00\x00\x14\x00\x00\x00\x01\x00\x18\x00",
+		"tiff":      "II\x2a\x00\x08\x00\x00\x00\x01\x00",
+		"heic":      "\x00\x00\x00\x14ftypheic\x00\x00\x00\x00mif1\x00\x00\x00\x20meta",
+		"fake-heic": "\x00\x00\x00\x14ftypheic\x00\x00\x00\x00mif1",
+		"fake-gif":  "GIF89a\x90\x01\x90\x01\x00\x00\x00",
+		"fake":      "BMthis is not a bitmap",
+		"bad":       "not an image",
+	}
+	original := mediaClient
+	t.Cleanup(func() { mediaClient = original })
+	mediaClient = &http.Client{Transport: referenceResponse(func(r *http.Request) (*http.Response, error) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		resp := &http.Response{StatusCode: http.StatusOK, ContentLength: -1}
+		if header, ok := images[name]; ok {
+			resp.Body = io.NopCloser(strings.NewReader(header + strings.Repeat("\x00", 1024-len(header))))
+		} else if name == "denied" {
+			resp.StatusCode, resp.Body = 403, http.NoBody
+		} else {
+			f, err := os.Open(dir + r.URL.Path)
+			if err != nil {
+				return nil, err
+			}
+			resp.Body = f
+		}
+		return resp, nil
+	})}
+	for _, tc := range []struct {
+		model, file string
+		fallback    bool
+	}{
+		{"doubao-seedance-2-0-fast-260128", "large", true},
+		{"doubao-seedance-2-0-mini-260615", "large", true},
+		{model20, "large", true},
+		{model20, "movie", true},
+		{model20, "oversized", false},
+		{happyWan, "iso", true},
+		{model25, "gif", true},
+		{happyWan, "bmp", true},
+		{model20, "tiff", true},
+		{"doubao-seedance-2-6-261215", "heic", true},
+		{model20, "bad", false},
+		{happyWan, "fake", false},
+		{model20, "fake-heic", false},
+		{model20, "fake-gif", false},
+		{happyWan, "broken", false},
+		{model20, "denied", false},
+		{model25, "gif+denied", false},
+	} {
+		t.Run(tc.model+"/"+tc.file, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/test-cli"
+			require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+echo "$1 $2" >> "$(dirname "$0")/calls"
+echo '{"ok":true,"data":{"userId":17}}'
+`), 0700))
+			var req request
+			require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+			req.Model = tc.model
+			for _, name := range strings.Split(tc.file, "+") {
+				ref := &source{URL: "https://cdn.example.org/" + name}
+				m := material{Type: "video_url", Role: "reference_video", Video: ref}
+				if _, ok := images[name]; ok {
+					m = material{Type: "image_url", Role: "reference_image", Image: ref}
+				}
+				req.Metadata.Content = append(req.Metadata.Content, m)
+			}
+			b, err := json.Marshal(req)
+			require.NoError(t, err)
+			require.Equal(t, 202, bridgeRequest(s, "", string(b), s.key).Code)
+			require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+			require.NoError(t, s.step())
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			assert.Zero(t, j.Reserved)
+			calls, err := os.ReadFile(s.dir + "/calls")
+			require.NoError(t, err)
+			assert.Equal(t, "auth account\n", string(calls))
+			if tc.fallback {
+				require.Equal(t, "fallback", j.Status, j.Reason)
+				assert.Equal(t, "reference_unsupported", j.Reason)
+				reply := bridgeRequest(s, "/claim", "", s.key)
+				require.Equal(t, 200, reply.Code)
+				assert.Equal(t, b, reply.Body.Bytes())
+			} else {
+				assert.Equal(t, "failed", j.Status)
+				assert.Equal(t, "invalid_media", j.Reason)
+			}
+			assert.Equal(t, 409, bridgeRequest(s, "/claim", "", s.key).Code)
+		})
 	}
 }
 

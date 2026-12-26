@@ -152,16 +152,28 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	if ratio != "" {
 		args = append(args, "--ratio", ratio)
 	}
-	var ids []string
+	// Check every reference before allowing a paid replay. An unsupported
+	// first item must not hide a later denied URL or malformed download.
+	paths := make([]string, len(r.Metadata.Content))
+	officialOnly := false
 	for i, m := range r.Metadata.Content {
-		kind, _ := m.media()
 		path, err := sourceFile(s.ctx, m, dir, i, r.Model)
 		if errors.Is(err, errReferenceUnsupported) {
-			return receipt{}, "reference_unsupported"
+			officialOnly = true
+			continue
 		}
 		if err != nil {
 			return receipt{}, "invalid_media"
 		}
+		paths[i] = path
+	}
+	if officialOnly {
+		return receipt{}, "reference_unsupported"
+	}
+	var ids []string
+	for i, path := range paths {
+		m := r.Metadata.Content[i]
+		kind, _ := m.media()
 		up, c := s.preflight("resource", "upload", "--project-id", s.project, "--type", kind, "--file", path, "--resource-id", newUUID())
 		if c != 0 || up.ResourceID == "" {
 			return receipt{}, preflightFailure(c, "upload_failed")

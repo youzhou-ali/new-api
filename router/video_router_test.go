@@ -648,7 +648,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	engine.Use(middleware.UsageTags(), middleware.BodyStorageCleanup())
 	SetTaskPluginProtocolRouter(engine)
 	SetTaskRouter(engine)
-	user := model.User{Username: "personal-seedance", Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}
+	user := model.User{Username: "personal-seedance", Status: common.UserStatusEnabled, Group: "default", Quota: common.QuotaRound(20 * common.QuotaPerUnit)}
 	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
 	require.NoError(t, model.DB.Create(&user).Error)
 	usable, ratios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
@@ -975,7 +975,17 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720p","metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
 	parent = submit("owner", wan)
 	startClaims := claimed
-	for range 4 {
+	service.RunTaskPollingOnce(t.Context(), nil)
+	require.Equal(t, 7, official)
+	// Redirect new traffic to the official channel while the Alibaba child
+	// is still running. The parent must not need the bridge to finish.
+	owner, err := model.GetTokenByIds(41, user.Id)
+	require.NoError(t, err)
+	groups := owner.AutoGroups
+	require.NoError(t, owner.SetAutoGroups([]string{"default"}))
+	require.NoError(t, model.DB.Model(owner).Update("auto_groups", owner.AutoGroups).Error)
+	t.Setenv("JIMENG_CLI_URL", "")
+	for range 3 {
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
 	assert.Equal(t, 7, official)
@@ -1000,11 +1010,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Equal(t, common.QuotaRound(0.02*common.QuotaPerUnit), child.Quota)
 	require.NoError(t, model.DB.First(&balance, user.Id).Error)
 	assert.Equal(t, beforeFailure-child.Quota, balance.Quota)
+	t.Setenv("JIMENG_CLI_URL", privateURL)
+	// A newly healthy bridge must not re-enable a group that was removed.
+	beforeStaged := staged
+	submit("owner", wan)
+	assert.Equal(t, 8, official)
+	assert.Equal(t, beforeStaged, staged)
+	assert.Equal(t, "official-video", send("owner", video+"/content", "", 200))
+	require.NoError(t, model.DB.Model(owner).Update("auto_groups", groups).Error)
 	task.Properties.OriginModelName = seed25
 	_, _, err = service.JimengOfficialTask(task)
 	assert.ErrorContains(t, err, "invalid official task binding")
 	// Valid vendor-only options and short clips must go directly to Bailian.
-	beforeStaged := staged
 	for _, request := range []string{
 		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9"}}`,
 		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","generate_audio":false}}`,
@@ -1026,4 +1043,42 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), failed.Status)
 	assert.Equal(t, beforeExpiry, official)
+
+	// The shared-model check applies even with the personal channel off.
+	// Official requests must still use the existing model-level expressions
+	// without requiring a per-plugin override for any of these models.
+	t.Setenv("JIMENG_CLI_URL", "")
+	const modesKey = "billing_setting.billing_mode"
+	const exprsKey = "billing_setting.billing_expr"
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{modesKey: saved[modesKey], exprsKey: saved[exprsKey]}))
+	})
+	modes, exprs := map[string]string{}, map[string]string{}
+	for _, name := range personal {
+		modes[name] = billing_setting.BillingModeTieredExpr
+		exprs[name] = `u("resolution") == "720p" && u("video_input") == "none" ? tier("text", u("tokens") * 5 / 1000000) : tier("video", u("tokens") * 3 / 1000000)`
+	}
+	exprs["happywan"] = `u("resolution") == "720P" ? tier("720P", u("seconds") * 0.01) : tier("other", u("seconds") * 0.02)`
+	modeJSON, err := common.Marshal(modes)
+	require.NoError(t, err)
+	exprJSON, err := common.Marshal(exprs)
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{modesKey: string(modeJSON), exprsKey: string(exprJSON)}))
+	pricing(map[string]string{})
+	beforeStaged = staged
+	for _, name := range personal {
+		body := strings.Replace(strings.Replace(text, seed20, name, 1), "1080p", "720p", 1)
+		id := submit("sibling", body)
+		task, found, err := model.GetByTaskId(user.Id, id)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, service.JimengOfficialPlugin(name), string(task.Platform))
+		require.NotNil(t, task.PrivateData.BillingContext)
+		require.NotNil(t, task.PrivateData.BillingContext.TieredSnapshot)
+		assert.Equal(t, exprs[name], task.PrivateData.BillingContext.TieredSnapshot.ExprString)
+		assert.Positive(t, task.Quota, name)
+	}
+	assert.Equal(t, beforeStaged, staged)
+	assert.Equal(t, beforeExpiry+len(personal), official)
 }

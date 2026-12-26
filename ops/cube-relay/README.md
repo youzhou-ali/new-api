@@ -28,6 +28,14 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 安全检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和 [REST API](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)。回归覆盖跨 Token 访问、过期授权、重放、请求篡改、私网地址和下载中断。Linux 登录持久化及真实官方扣费仍需在授权环境验收。
 
+### 视频扩展发布与回退
+
+升级前用普通用户视角保存 `/api/pricing` 中这 8 个模型的官方价格。即使不启用个人渠道，共享模型也会校验官方表达式的全部 `u()` 字段，包括未命中的分支。优先检查 `billing_plugin_variants` 中官方插件的表达式，无分项时检查模型的 `billing_expr`。对照待发版的官方插件，方舟只用 `tokens`、`resolution`、`video_input`，百炼 HappyWan 只用 `seconds`、`resolution`。特别核对依赖站点配置的 Fast 和 Mini。缺价或字段不兼容时保留现有版本。升级后再比对官方分项和普通 Token 的可用模型，通过后才把扩展加入个人组。不能把即梦零价填到模型级。
+
+**撤回时，从本人 Token 的 auto 分组中移除即梦组，恢复原有组顺序。保留当前镜像、桥接、渠道和密钥。** 在途任务继续轮询，已切到百炼的 HappyWan 用原任务号查询和下载。#27 只认识方舟子任务，直接换回该镜像会使百炼子任务的原 ID 失效，已扣费用也不会因此退回。
+
+换镜像前同时核对目标镜像和 `update.sh` 健康检查失败时会恢复的镜像。只要其中一个不识别百炼子任务，就要先停止即梦接单，确认所有即梦父任务及 `task_jm_*` 百炼子任务已结清，取回所需成片且下载保留期已结束。仍需按原 ID 下载时保留兼容版本。误回退后恢复兼容镜像并按原 ID 核查，不重发生成或恢复数据库。
+
 ## 后续升级
 
 在 GitHub Actions 运行 `Build release image (GHCR)`。核对发布版本的数据库要求。中转账号无 DDL 权限，表结构有变化时要先准备并执行对应增量 SQL。首次建表文件不可在已用库上重跑。
