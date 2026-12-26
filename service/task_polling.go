@@ -507,6 +507,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		key = privateData.Key
 	}
 	snap := task.Snapshot()
+	if task.Platform == JimengCLI && (baseURL == "" || baseURL != JimengURL() || proxy != "") {
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, 0, "unexpected Jimeng bridge address")
+	}
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, 0, err.Error())
@@ -546,6 +549,11 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
 	}
 
+	if task.Platform == JimengCLI && resp.StatusCode == http.StatusOK {
+		if err = jimengFallback(ctx, task, baseURL, key, responseBody, taskResult); err != nil {
+			return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, resp.StatusCode, err.Error())
+		}
+	}
 	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 
 	parsedStatus := model.TaskStatus(taskResult.Status)

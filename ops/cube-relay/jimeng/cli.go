@@ -1,0 +1,310 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type receipt struct {
+	Subject          struct{ Kind, UserID string } `json:"consumptionSubject"`
+	UserID           json.Number
+	Image            struct{ Width, Height int }
+	AvailableCredits string
+	ResourceID       string
+	Node             struct {
+		NodeID     string
+		Generation struct {
+			Mode, Model, Resolution, Ratio string
+			DurationSeconds, OutputCount   int
+			References                     []struct{ ID string }
+		}
+	}
+	TotalMaxCredits *int64
+	Confirmable     bool
+	Items           []struct {
+		NodeID, State string
+		MaxCredits    *int64
+		Error         struct{ Code int }
+	}
+	CreditCeiling           *int64
+	CreditConfirmationToken string
+	State, Status           string
+	Resources               []struct {
+		State, ResourceID string
+		ServiceCode       int
+	}
+	CreditsAmount *int64
+	Video         struct {
+		Width, Height   int
+		Resolution      string
+		DurationSeconds float64
+	}
+}
+
+func (s *server) call(args ...string) (receipt, int) {
+	var reply struct {
+		OK    bool
+		Data  receipt
+		Error struct{ Code int }
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 100*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.binary, append([]string{"--format", "json", "--non-interactive"}, args...)...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "DREAMINA_CANVAS_NO_UPDATE_NOTIFIER=1", "DREAMINA_CANVAS_STATE_DIR=" + os.Getenv("DREAMINA_CANVAS_STATE_DIR")}
+	b, err := cmd.Output()
+	if e, ok := err.(*exec.ExitError); ok && len(b) == 0 {
+		b = e.Stderr
+	}
+	if json.Unmarshal(b, &reply) != nil {
+		return receipt{}, -1
+	}
+	if err != nil || !reply.OK {
+		return reply.Data, nonzero(reply.Error.Code)
+	}
+	return reply.Data, 0
+}
+func nonzero(code int) int {
+	if code == 0 {
+		return -1
+	}
+	return code
+}
+
+// prepare creates an inert draft. Only run(), after the durable reservation,
+// is allowed to dispatch a billable operation.
+func (s *server) prepare(id string, r request) (receipt, string) {
+	model, mode, ok := r.spec()
+	if !ok {
+		return receipt{}, "invalid_request"
+	}
+	account, code := s.call("auth", "account")
+	if code != 0 || account.UserID == "" {
+		return receipt{}, "login_unavailable"
+	}
+	if account.UserID.String() != s.owner {
+		return receipt{}, "owner_mismatch"
+	}
+	dir, err := os.MkdirTemp(s.dir, "refs-")
+	if err != nil {
+		return receipt{}, "storage_error"
+	}
+	defer os.RemoveAll(dir)
+	ratio := r.Metadata.Ratio
+	if ratio == "" {
+		ratio = "16:9"
+	}
+	args := []string{"node", "create", "video", "--mode", mode, "--project-id", s.project, "--title", "Cube · " + id,
+		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", r.Size, "--ratio", ratio,
+		"--prompt=" + strings.ReplaceAll(r.Prompt, "{{", `\{{`)}
+	var ids []string
+	for i, m := range r.Metadata.Content {
+		kind, _ := m.media()
+		path, err := sourceFile(s.ctx, m, dir, i, r.Model)
+		if err != nil {
+			return receipt{}, "invalid_media"
+		}
+		up, c := s.call("resource", "upload", "--project-id", s.project, "--type", kind, "--file", path)
+		if c != 0 || up.ResourceID == "" {
+			return receipt{}, "upload_failed"
+		}
+		// Canvas follows the first frame even when its draft reports the
+		// requested ratio. Never silently turn a portrait request into landscape.
+		if m.Role == "first_frame" && r.Metadata.Ratio != "" {
+			src, code := s.call("resource", "get", "--resource-id", up.ResourceID, "--project-id", s.project)
+			if code != 0 || src.Image.Width < 1 || src.Image.Height < 1 {
+				return receipt{}, "invalid_media"
+			}
+			w, h, _ := strings.Cut(ratio, ":")
+			rw, _ := strconv.Atoi(w)
+			rh, _ := strconv.Atoi(h)
+			if math.Abs(float64(src.Image.Width*rh)/float64(src.Image.Height*rw)-1) > 0.02 {
+				return receipt{}, "frame_ratio_unsupported"
+			}
+		}
+		ids = append(ids, up.ResourceID)
+		args = append(args, "--ref", "res:"+up.ResourceID)
+	}
+	draft, c := s.call(args...)
+	if c != 0 || draft.Node.NodeID == "" {
+		return receipt{}, "draft_failed"
+	}
+	g := draft.Node.Generation
+	if g.Model != model || g.Mode != mode || g.Ratio != ratio || g.DurationSeconds != r.Seconds || g.Resolution != r.Size || g.OutputCount != 1 || len(g.References) != len(ids) {
+		return receipt{}, "draft_mismatch"
+	}
+	for i, ref := range g.References {
+		if ref.ID != ids[i] {
+			return receipt{}, "draft_mismatch"
+		}
+	}
+	node := draft.Node.NodeID
+	q, c := s.call("node", "quote", "--project-id", s.project, "--node-id", node)
+	if c != 0 {
+		return receipt{}, "quote_failed"
+	}
+	if q.Subject.Kind != "personal" || q.Subject.UserID != account.UserID.String() {
+		return receipt{}, "owner_mismatch"
+	}
+	if !q.Confirmable || len(q.Items) != 1 || q.Items[0].NodeID != node || q.TotalMaxCredits == nil ||
+		*q.TotalMaxCredits < 0 || q.Items[0].MaxCredits == nil || *q.Items[0].MaxCredits != *q.TotalMaxCredits {
+		return receipt{}, "invalid_quote"
+	}
+	balance, err := strconv.ParseInt(account.AvailableCredits, 10, 64)
+	if err != nil {
+		return receipt{}, "invalid_balance"
+	}
+	if balance < *q.TotalMaxCredits {
+		return q, "insufficient_credits"
+	}
+	return q, ""
+}
+
+func (s *server) run(j *job) {
+	args := []string{"--project-id", s.project, "--node-id", j.Node}
+	approval, c := s.call(append([]string{"node", "confirm"}, append(args, "--credit-ceiling", strconv.FormatInt(j.Reserved, 10))...)...)
+	if c != 0 || approval.CreditCeiling == nil || *approval.CreditCeiling != j.Reserved || approval.CreditConfirmationToken == "" {
+		j.Reserved = 0
+		j.finish("failed", "confirmation_failed")
+		return
+	}
+	j.Status = "running"
+	if s.save(*j) != nil {
+		j.Reserved = 0
+		j.finish("failed", "storage_error")
+		return
+	}
+	// A timeout or a lost receipt must never result in another node run.
+	r, c := s.call("node", "run", "--project-id", s.project, "--node-id", j.Node, "--submit-id", j.Submit,
+		"--credit-token", approval.CreditConfirmationToken)
+	if len(r.Items) == 1 && r.Items[0].State == "rejected" {
+		j.Reserved = 0
+		j.reject(r.Items[0].Error.Code)
+	} else if c != 0 {
+		j.Reason = "checking_submission"
+	}
+}
+
+func (j *job) reject(code int) {
+	// Only explicit terminal technical errors can authorize a paid failover.
+	// Unknown vendor, policy and moderation codes are deliberately excluded.
+	if code == 20057 {
+		j.finish("failed", "invalid_reference_video_resolution")
+	} else if code == 500 || code == 502 || code == 503 || code == 504 {
+		j.finish("fallback", "technical_failure")
+	} else {
+		j.finish("failed", "generation_rejected")
+	}
+	j.ServiceCode = code
+}
+
+func (s *server) poll(j *job) {
+	r, c := s.call("operation", "status", j.Submit, "--project-id", s.project)
+	if c != 0 {
+		return
+	}
+	if r.State == "canceled" || r.State == "cancelled" {
+		j.finish("failed", "cancelled")
+		return
+	}
+	if len(r.Resources) != 1 {
+		if r.State == "failed" {
+			j.finish("failed", "generation_failed")
+		}
+		return
+	}
+	res := r.Resources[0]
+	if res.State == "failed" || r.State == "failed" {
+		if res.ResourceID != "" {
+			info, code := s.call("resource", "get", "--resource-id", res.ResourceID, "--project-id", s.project)
+			if code == 0 && info.Status == "failed" {
+				j.recordCharge(res.ResourceID, info)
+			}
+		}
+		j.reject(res.ServiceCode)
+		return
+	}
+	if res.State != "succeeded" || res.ResourceID == "" {
+		return
+	}
+	info, c := s.call("resource", "get", "--resource-id", res.ResourceID, "--project-id", s.project)
+	if c != 0 || info.Status != "success" {
+		return
+	}
+	j.recordCharge(res.ResourceID, info)
+	if info.Video.Resolution != "" && info.Video.Resolution != j.Size ||
+		info.Video.DurationSeconds > 0 && math.Abs(info.Video.DurationSeconds-float64(j.Seconds)) > 0.5 {
+		j.finish("failed", "unexpected_video_specification")
+		return
+	}
+	j.Reason = "downloading"
+	dest := s.path(j.ID, ".mp4")
+	if !validMP4(dest) {
+		tmp := s.path(j.ID, ".partial.mp4")
+		os.Remove(tmp)
+		_, c = s.call("resource", "download", res.ResourceID, "--project-id", s.project, "--output", tmp)
+		if c != 0 || !validMP4(tmp) || os.Rename(tmp, dest) != nil {
+			return
+		}
+	}
+	j.finish("succeeded", "")
+}
+
+// The work's creditsAmount is independent of any later refund.
+func (j *job) recordCharge(id string, info receipt) {
+	j.Resource = id
+	if info.CreditsAmount != nil && *info.CreditsAmount >= 0 && *info.CreditsAmount <= j.Reserved && (j.Spent == nil || *j.Spent != *info.CreditsAmount) {
+		j.Spent = info.CreditsAmount
+	}
+}
+
+func validMP4(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || stat.Size() <= 1024 {
+		return false
+	}
+	// The CLI produces a self-contained MP4. A partial file may still have a
+	// valid ftyp header, so check every top-level box before serving it.
+	var header [8]byte
+	var movie, media bool
+	for offset := int64(0); offset < stat.Size(); {
+		if _, err = f.ReadAt(header[:], offset); err != nil {
+			return false
+		}
+		size := int64(binary.BigEndian.Uint32(header[:4]))
+		kind := string(header[4:])
+		if offset == 0 && kind != "ftyp" {
+			return false
+		}
+		if size == 1 {
+			if _, err = f.ReadAt(header[:], offset+8); err != nil {
+				return false
+			}
+			size = int64(binary.BigEndian.Uint64(header[:]))
+			if size < 16 {
+				return false
+			}
+		}
+		if size < 8 || size > stat.Size()-offset {
+			return false
+		}
+		movie = movie || kind == "moov"
+		media = media || kind == "mdat"
+		offset += size
+	}
+	return movie && media
+}
+
+var errUnavailable = errors.New("state unavailable")

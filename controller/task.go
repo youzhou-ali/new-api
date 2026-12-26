@@ -37,7 +37,7 @@ var (
 )
 
 func GetTask(c *gin.Context) {
-	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("key"))
+	task, exists, err := service.GetTokenTask(c, c.Param("key"))
 	if err != nil {
 		videoProxyError(c, http.StatusInternalServerError, "server_error", "Failed to query task")
 		return
@@ -70,7 +70,7 @@ func GetTask(c *gin.Context) {
 }
 
 func GetTaskArtifacts(c *gin.Context) {
-	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("key"))
+	task, exists, err := service.GetTokenTask(c, c.Param("key"))
 	if err != nil {
 		writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_internal_error", "Failed to query task")
 		return
@@ -279,6 +279,9 @@ func getTaskForArtifactRequest(c *gin.Context, taskID string) (*model.Task, bool
 		if err != nil || !exists || task == nil {
 			return task, exists, err
 		}
+		if !service.TaskTokenAllowed(task, 0) {
+			return nil, false, nil
+		}
 		owner, err := model.GetUserCache(task.UserId)
 		if err != nil || owner == nil || owner.Status != common.UserStatusEnabled {
 			return nil, false, err
@@ -286,9 +289,20 @@ func getTaskForArtifactRequest(c *gin.Context, taskID string) (*model.Task, bool
 		return task, true, nil
 	}
 	if c.GetInt("token_id") == 0 && c.GetInt("role") >= common.RoleAdminUser {
-		return model.GetByOnlyTaskId(taskID)
+		task, found, err := model.GetByOnlyTaskId(taskID)
+		if found && !service.TaskTokenAllowed(task, 0) {
+			return nil, false, nil
+		}
+		return task, found, err
 	}
-	return model.GetByTaskId(c.GetInt("id"), taskID)
+	task, found, err := service.GetTokenTask(c, taskID)
+	if found && task.Platform == service.JimengCLI && task.Status == model.TaskStatusSuccess {
+		var state struct{ Status string }
+		if common.Unmarshal(task.Data, &state) == nil && state.Status == "fallback" {
+			return service.JimengOfficialTask(task)
+		}
+	}
+	return task, found, err
 }
 
 func writeTaskArtifactProjectionError(c *gin.Context, err error) {

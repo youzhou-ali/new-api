@@ -1,0 +1,240 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/gin-gonic/gin"
+)
+
+const JimengCLI = "jimeng-cli"
+const officialPrefix = "task_jm_"
+
+// The bridge must be configured independently of channel data. Never allow a
+// plugin or a client's URL to select an internal destination or redirect.
+func JimengURL() string {
+	raw := os.Getenv("JIMENG_CLI_URL")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || raw != u.Scheme+"://"+u.Host {
+		return ""
+	}
+	return raw
+}
+
+func JimengOwner(tokenID int) bool {
+	return tokenID > 0 && strconv.Itoa(tokenID) == os.Getenv("JIMENG_CLI_TOKEN_ID")
+}
+
+var JimengClient = &http.Client{
+	Timeout:       40 * time.Second,
+	Transport:     &http.Transport{MaxIdleConnsPerHost: 4, IdleConnTimeout: time.Minute},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func JimengReady(c *gin.Context) bool {
+	if !JimengOwner(c.GetInt("token_id")) || JimengURL() == "" || c.Request.URL.Path != "/v1/videos" {
+		return false
+	}
+	const checked = "jimeng_bridge_ready"
+	if v, ok := c.Get(checked); ok {
+		return v == true
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, JimengURL()+"/ready", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := JimengClient.Do(req)
+	ready := false
+	if err == nil {
+		resp.Body.Close()
+		ready = resp.StatusCode == http.StatusNoContent
+	}
+	c.Set(checked, ready)
+	return ready
+}
+
+// Persist the access rule even when the original request went directly to
+// the official provider or the owner configuration is later removed.
+func BindPersonalVideoToken(task *model.Task) bool {
+	if task.Platform == JimengCLI {
+		return true
+	}
+	if task.Platform != "doubao" || !JimengOwner(task.PrivateData.TokenId) {
+		return false
+	}
+	name := task.Properties.OriginModelName
+	return name == "doubao-seedance-2-0-260128" || name == "doubao-seedance-2-5-260628"
+}
+
+// API tokens can share a New API user. Neither a sibling token nor an
+// anonymous artifact signature grants access to a personal generation.
+func TaskTokenAllowed(task *model.Task, tokenID int) bool {
+	if task == nil {
+		return false
+	}
+	if !task.PrivateData.TokenBound && task.Platform != JimengCLI {
+		return true
+	}
+	return tokenID > 0 && tokenID == task.PrivateData.TokenId
+}
+
+func GetTokenTask(c *gin.Context, id string) (*model.Task, bool, error) {
+	task, ok, err := model.GetByTaskId(c.GetInt("id"), id)
+	if ok && !TaskTokenAllowed(task, c.GetInt("token_id")) {
+		return nil, false, nil
+	}
+	return task, ok, err
+}
+
+// Bind a later paid replay to the exact bytes sent to the bridge, after
+// multipart references have been resolved. Keep only the digest in New API.
+func JimengRequestState(body io.Reader) ([]byte, error) {
+	reader, ok := body.(io.ReadSeeker)
+	if !ok {
+		return nil, errors.New("unverifiable Jimeng submission")
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, reader); err != nil {
+		return nil, err
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return common.Marshal(map[string]string{"request_sha256": hex.EncodeToString(digest.Sum(nil))})
+}
+
+// The POST only stages the job. Recover a dropped acknowledgement by reading
+// the existing record. Never resend the original POST on a transport failure.
+func RecoverJimengSubmission(ctx context.Context, id, key string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, JimengURL()+"/jobs/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	return JimengClient.Do(req)
+}
+
+// Only this process can mark an internal replay. It traverses the normal
+// authentication, pricing, reservation and persistence path exactly once.
+type officialReplay struct{}
+
+var JimengOfficialHandler http.Handler
+
+func JimengReplayID(ctx context.Context) string {
+	id, _ := ctx.Value(officialReplay{}).(string)
+	return id
+}
+
+func officialID(task *model.Task) string {
+	return officialPrefix + strings.TrimPrefix(task.TaskID, "task_")
+}
+
+func JimengOfficialTask(parent *model.Task) (*model.Task, bool, error) {
+	child, found, err := model.GetByTaskId(parent.UserId, officialID(parent))
+	if found && (child.Platform != "doubao" || child.Properties.OriginModelName != parent.Properties.OriginModelName || child.PrivateData.TokenId != parent.PrivateData.TokenId) {
+		return nil, false, errors.New("invalid official task binding")
+	}
+	return child, found, err
+}
+
+func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, body []byte, result *relaycommon.TaskInfo) error {
+	var state struct{ ID, Status, Reason string }
+	if common.Unmarshal(body, &state) != nil || state.Status != "fallback" {
+		return nil
+	}
+	if state.ID != task.TaskID || (state.Reason != "insufficient_credits" && state.Reason != "login_unavailable" && state.Reason != "technical_failure" && state.Reason != "frame_ratio_unsupported") {
+		result.Status = model.TaskStatusFailure
+		result.Reason = "Unconfirmed Jimeng failure"
+		return nil
+	}
+	child, found, err := JimengOfficialTask(task)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if JimengOfficialHandler == nil || !JimengOwner(task.PrivateData.TokenId) || baseURL == "" || baseURL != JimengURL() {
+			result.Status = model.TaskStatusFailure
+			result.Reason = "Official fallback is not configured"
+			return nil
+		}
+		token, err := model.GetTokenByIds(task.PrivateData.TokenId, task.UserId)
+		if err != nil || token == nil || len(token.GetIpLimits()) > 0 {
+			result.Status = model.TaskStatusFailure
+			result.Reason = "Official fallback requires a valid unrestricted source IP"
+			return nil
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/jobs/"+url.PathEscape(task.TaskID)+"/claim", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := JimengClient.Do(req)
+		if err != nil {
+			return errors.New("official fallback claim unavailable")
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return errors.New("official fallback pending reconciliation")
+		}
+		const limit = 96 << 20
+		b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		var payload struct{ Model string }
+		var saved struct {
+			Digest string `json:"request_sha256"`
+		}
+		sum := sha256.Sum256(b)
+		if err != nil || len(b) > limit || common.Unmarshal(task.PrivateData.PluginState, &saved) != nil || saved.Digest != hex.EncodeToString(sum[:]) ||
+			common.Unmarshal(b, &payload) != nil || payload.Model != task.Properties.OriginModelName {
+			result.Status = model.TaskStatusFailure
+			result.Reason = "Invalid official fallback payload"
+			return nil
+		}
+		replayCtx, cancel := context.WithTimeout(context.WithValue(ctx, officialReplay{}, officialID(task)), 4*time.Minute)
+		defer cancel()
+		replay, err := http.NewRequestWithContext(replayCtx, http.MethodPost, "/v1/videos", bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		replay.RequestURI = "/v1/videos"
+		replay.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		replay.Header.Set("Content-Type", "application/json")
+		if e := task.PrivateData.Execution; e != nil {
+			replay.Header.Set(common.UsageTagKey, e.UsageTag)
+			replay.Header.Set(common.UsageRefKey, e.UsageRef)
+		}
+		output := httptest.NewRecorder()
+		JimengOfficialHandler.ServeHTTP(output, replay)
+		child, found, err = JimengOfficialTask(task)
+		if err != nil {
+			return err
+		}
+		if !found {
+			result.Status = model.TaskStatusFailure
+			result.Reason = "Official Seedance submission failed (HTTP " + strconv.Itoa(output.Code) + ")"
+			return nil
+		}
+	}
+	result.Status = string(child.Status)
+	if child.Status == model.TaskStatusNotStart || child.Status == model.TaskStatusSubmitted {
+		result.Status = model.TaskStatusInProgress
+	}
+	result.Progress = child.Progress
+	result.Reason = child.FailReason
+	return nil
+}

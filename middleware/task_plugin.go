@@ -350,7 +350,7 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			pinEndpoint(c)
 			return
 		}
-		endpoint, found := lookupTaskPluginEndpoint(generation, c.Request.Method, c.Request.URL.Path, request.Model)
+		endpoint, found := lookupTaskPluginEndpoint(c, generation, request.Model)
 		if !found {
 			c.Set(contextKeyTaskPluginEndpointModel, *request)
 			c.Next()
@@ -358,6 +358,10 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 		}
 
 		filter := dto.ChannelFilter{Kind: dto.FilterTaskPluginEndpoint}
+		if service.JimengReplayID(c.Request.Context()) != "" {
+			filter.Kind = dto.FilterTaskPluginIdentity
+			filter.TaskPluginKey = "doubao"
+		}
 		for _, candidate := range endpoint.Candidates {
 			filter.TaskPluginKeys = append(filter.TaskPluginKeys, candidate.Plugin.Meta.Key)
 			filter.TaskPluginChannelTypes = append(filter.TaskPluginChannelTypes, candidate.Plugin.Meta.ChannelTypes...)
@@ -393,7 +397,8 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 	}
 }
 
-func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, method, path, modelName string) (pluginruntime.PinnedEndpoint, bool) {
+func lookupTaskPluginEndpoint(c *gin.Context, generation *pluginruntime.RoutingGeneration, modelName string) (pluginruntime.PinnedEndpoint, bool) {
+	method, path := c.Request.Method, c.Request.URL.Path
 	lookupModel, pinModel, mappedModel := modelName, modelName, ""
 	if declared, ok := generation.CanonicalModel(modelName); ok {
 		lookupModel, pinModel = declared, declared
@@ -404,6 +409,15 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
 	}
 	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
+	if path == "/v1/videos" && method == http.MethodPost {
+		replay := service.JimengReplayID(c.Request.Context()) != ""
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(candidate pluginruntime.ProtocolBinding) bool {
+			if replay {
+				return candidate.Plugin.Meta.Key != "doubao"
+			}
+			return candidate.Plugin.Meta.Key == service.JimengCLI && (mappedModel != "" || !service.JimengReady(c))
+		})
+	}
 	// The legacy video DTO drops vendor options before the driver sees them.
 	// Reuse the full decoder only for the providers that support this alias.
 	if len(candidates) == 0 && method == http.MethodPost && path == "/v1/video/generations" {
@@ -455,7 +469,7 @@ func PinTaskPluginEndpoint() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		pinnedEndpoint, found := lookupTaskPluginEndpoint(generation, c.Request.Method, c.Request.URL.Path, claimedModel)
+		pinnedEndpoint, found := lookupTaskPluginEndpoint(c, generation, claimedModel)
 		if !found {
 			c.Set(contextKeyTaskPluginEndpointModel, *modelRequest)
 			c.Next()
@@ -1167,7 +1181,7 @@ func applyOriginTaskIntent(c *gin.Context, intent map[string]any, meta pluginrun
 		if err != nil {
 			return &originTaskIntentError{Code: "origin_task_not_found", Message: "origin task not found or not owned by you", StatusCode: http.StatusInternalServerError}
 		}
-		if !exist || task == nil {
+		if !exist || !service.TaskTokenAllowed(task, c.GetInt("token_id")) {
 			return &originTaskIntentError{Code: "origin_task_not_found", Message: "origin task not found or not owned by you", StatusCode: http.StatusBadRequest}
 		}
 		if _, allowed := allowedPlatform[task.Platform]; !allowed {
@@ -1256,7 +1270,9 @@ func renderTaskPluginQuery(
 	)
 	tasksByID := make(map[string]*model.Task, len(tasks))
 	for _, task := range tasks {
-		tasksByID[task.TaskID] = task
+		if service.TaskTokenAllowed(task, c.GetInt("token_id")) {
+			tasksByID[task.TaskID] = task
+		}
 	}
 	views := make([]dto.TaskView, 0, len(taskIDs))
 	for _, taskID := range taskIDs {

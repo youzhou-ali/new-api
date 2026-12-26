@@ -10,6 +10,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// NewJimengOfficialHandler reuses the normal submission route without
+// transmitting the user's token to an external listener.
+func NewJimengOfficialHandler() *gin.Engine {
+	handlers, err := taskPluginProtocolHandlers("openai_video", "create")
+	if err != nil {
+		panic(err)
+	}
+	engine := gin.New()
+	engine.Use(middleware.RequestId(), middleware.I18n(), middleware.BodyStorageCleanup(), middleware.UsageTags())
+	engine.POST("/v1/videos", handlers...)
+	return engine
+}
+
 func SetTaskPluginProtocolRouter(router *gin.Engine) {
 	for _, protocol := range pluginruntime.HostProtocols() {
 		for _, operation := range protocol.Operations {

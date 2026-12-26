@@ -15,11 +15,14 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -622,4 +625,209 @@ func TestSandAIVideoRelay(t *testing.T) {
 	assert.Contains(t, aliasStatus, `"status":"completed"`)
 	assert.Contains(t, aliasStatus, `"model":"video-alias"`)
 	assert.Equal(t, cost(8)+cost(5)+cost(4), spent())
+}
+
+func TestPersonalSeedanceVideoRelay(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}, &model.Log{}))
+	service.InitHttpClient()
+	engine := gin.New()
+	engine.Use(middleware.UsageTags(), middleware.BodyStorageCleanup())
+	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
+	user := model.User{Username: "personal-seedance", Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}
+	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
+	require.NoError(t, model.DB.Create(&user).Error)
+	for i, key := range []string{"owner", "sibling"} {
+		require.NoError(t, model.DB.Create(&model.Token{Id: 41 + i, UserId: user.Id, Key: key, RemainQuota: user.Quota, ExpiredTime: -1}).Error)
+	}
+	const privateURL = "http://127.0.0.1:8197"
+	const officialURL = "https://ark.example.com"
+	const seed20 = "doubao-seedance-2-0-260128"
+	const seed25 = "doubao-seedance-2-5-260628"
+	t.Setenv("JIMENG_CLI_URL", privateURL)
+	t.Setenv("JIMENG_CLI_TOKEN_ID", "41")
+	for i, p := range []string{service.JimengCLI, "doubao"} {
+		url := []string{privateURL, officialURL}[i]
+		priority := int64(10 - i)
+		c := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: p, BaseURL: &url, Group: "default", Models: seed20 + "," + seed25, Status: common.ChannelStatusEnabled, Key: p + "-secret", Priority: &priority}
+		c.SetSetting(dto.ChannelSettings{TaskPluginKey: p})
+		require.NoError(t, c.Insert())
+	}
+	model.InitChannelCache()
+	original := billing_setting.GetPluginBillingExprCopy()
+	pricing := func(m map[string]string) {
+		t.Helper()
+		raw, err := common.Marshal(m)
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: string(raw)}))
+	}
+	variants := make(map[string]string)
+	for _, name := range []string{seed20, seed25} {
+		variants["doubao::"+name] = `tier("official", 0.01)`
+	}
+	prevHandler, prevAdaptor, limit := service.JimengOfficialHandler, service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	service.JimengOfficialHandler = NewJimengOfficialHandler()
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	constant.TaskQueryLimit = 10
+	t.Cleanup(func() {
+		service.JimengOfficialHandler, service.GetTaskAdaptorFunc, constant.TaskQueryLimit = prevHandler, prevAdaptor, limit
+		pricing(original)
+		model.InitChannelCache()
+	})
+	var staged, claimed, official int
+	var originalBody, officialBody string
+	fallback := false
+	lostReceipt := true
+	transport := speakerTransport(func(req *http.Request) (*http.Response, error) {
+		path := req.URL.Path
+		mime, body, code := "application/json", "", http.StatusOK
+		switch req.URL.Host {
+		case "127.0.0.1:8197":
+			if path != "/ready" {
+				assert.Equal(t, "Bearer jimeng-cli-secret", req.Header.Get("Authorization"))
+			}
+			parts := strings.Split(path, "/")
+			switch {
+			case path == "/ready":
+				code = http.StatusNoContent
+			case req.Method == "GET" && len(parts) == 3:
+				body = fmt.Sprintf(`{"id":%q,"status":"staged"}`, parts[2])
+			case strings.HasSuffix(path, "/poll"):
+				state := "succeeded"
+				if fallback {
+					state = "fallback"
+				}
+				body = fmt.Sprintf(`{"id":%q,"status":%q,"duration":6,"resolution":"1080p","reason":"insufficient_credits"}`, parts[2], state)
+			case strings.HasSuffix(path, "/claim"):
+				claimed++
+				body = originalBody
+			case strings.HasSuffix(path, "/content"):
+				mime, body = "video/mp4", "personal-video"
+			default:
+				staged++
+				data, err := io.ReadAll(req.Body)
+				assert.NoError(t, err)
+				originalBody = string(data)
+				if lostReceipt {
+					lostReceipt = false
+					return nil, io.ErrUnexpectedEOF
+				}
+				body = fmt.Sprintf(`{"id":%q,"status":"staged"}`, parts[2])
+			}
+		case "ark.example.com":
+			assert.Equal(t, "Bearer doubao-secret", req.Header.Get("Authorization"))
+			if req.Method == "POST" {
+				official++
+				data, err := io.ReadAll(req.Body)
+				assert.NoError(t, err)
+				officialBody = string(data)
+				body = fmt.Sprintf(`{"id":"vendor-%d"}`, official)
+			} else {
+				body = `{"status":"succeeded","duration":6,"resolution":"1080p","content":{"video_url":"https://93.184.216.34/official.mp4"}}`
+			}
+		case "93.184.216.34":
+			assert.Empty(t, req.Header.Get("Authorization"))
+			mime, body = "video/mp4", "official-video"
+		default:
+			return nil, fmt.Errorf("unexpected URL %s", req.URL)
+		}
+		return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {mime}}, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for _, client := range []*http.Client{service.GetHttpClient(), service.GetSSRFProtectedHTTPClient(), service.JimengClient} {
+		prev := client.Transport
+		client.Transport = transport
+		t.Cleanup(func() { client.Transport = prev })
+	}
+	send := func(key, path, body string, status int) string {
+		t.Helper()
+		method := http.MethodGet
+		if body != "" {
+			method = http.MethodPost
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-"+key)
+		req.Header.Set(common.UsageRefKey, "seedance-check")
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		require.Equal(t, status, out.Code, out.Body.String())
+		assert.NotContains(t, out.Body.String(), "secret")
+		return out.Body.String()
+	}
+	submit := func(key, body string) string {
+		t.Helper()
+		var video struct{ ID string }
+		require.NoError(t, common.Unmarshal([]byte(send(key, "/v1/videos", body, 200)), &video))
+		require.NotEmpty(t, video.ID)
+		return video.ID
+	}
+	const text = `{"model":"doubao-seedance-2-0-260128","prompt":"water","seconds":6,"size":"1080p","metadata":{"ratio":"9:16"}}`
+	pricing(variants)
+	send("owner", "/v1/videos", text, 400)
+	assert.Zero(t, staged)
+	for _, name := range []string{seed20, seed25} {
+		variants["jimeng-cli::"+name] = `tier("jimeng_free", 0)`
+	}
+	pricing(variants)
+	id := submit("owner", text)
+	assert.JSONEq(t, text, originalBody)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	video := "/v1/videos/" + id
+	assert.Contains(t, send("owner", video, "", 200), `"status":"completed"`)
+	assert.Equal(t, "personal-video", send("owner", video+"/content", "", 200))
+	send("sibling", video, "", 400)
+	send("sibling", video+"/content", "", 404)
+	send("sibling", "/v1/tasks/"+id, "", 404)
+	var balance model.User
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	assert.Equal(t, user.Quota, balance.Quota)
+	assert.Zero(t, official)
+	fallback = true
+	parent := submit("owner", strings.Replace(text, seed20, seed25, 1))
+	for range 4 {
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
+	assert.Equal(t, 1, claimed)
+	assert.Equal(t, 1, official)
+	assert.Equal(t, "official-video", send("owner", "/v1/videos/"+parent+"/content", "", 200))
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16"}`, officialBody)
+	task, found, err := model.GetByTaskId(user.Id, parent)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Zero(t, task.Quota)
+	child, found, err := service.JimengOfficialTask(task)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotNil(t, child.PrivateData.Execution)
+	assert.Equal(t, "seedance-check", child.PrivateData.Execution.UsageRef)
+	assert.Equal(t, common.QuotaRound(0.01*common.QuotaPerUnit), child.Quota)
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	assert.Equal(t, user.Quota-child.Quota, balance.Quota)
+	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(child.TaskID, "task_"), "", 404)
+	submit("sibling", text)
+	direct := submit("owner", strings.Replace(text, `"ratio":"9:16"`, `"ratio":"9:16","seed":0,"generate_audio":false`, 1))
+	send("sibling", "/v1/videos/"+direct, "", 400)
+	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(direct, "task_"), "", 404)
+	assert.Contains(t, officialBody, `"generate_audio":false`)
+	assert.Contains(t, officialBody, `"seed":0`)
+	assert.Equal(t, 2, staged)
+	assert.Equal(t, 3, official)
+
+	// A response from another task cannot authorize a paid submission, even
+	// when the model and credentials match the original request.
+	wrong := submit("owner", text)
+	originalBody = strings.Replace(originalBody, "water", "different", 1)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	assert.Contains(t, send("owner", "/v1/videos/"+wrong, "", 200), `"status":"failed"`)
+	assert.Equal(t, 3, official)
+	expired := submit("owner", text)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 41).Update("expired_time", time.Now().Unix()-5).Error)
+	service.RunTaskPollingOnce(t.Context(), nil)
+	failed, found, err := model.GetByTaskId(user.Id, expired)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), failed.Status)
+	assert.Equal(t, 3, official)
 }

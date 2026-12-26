@@ -12,6 +12,18 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 模型表达式按美元计价。美元报价直接填写，人民币报价除以 7 后填写，保留原计费单位。新增 Seedance 时分别核对每个分辨率下有、无视频输入的每百万 Token 价格。升级后检查 `/api/status` 的币种、汇率和额度比例，再通过 `/api/pricing` 核对实际表达式。站点显式定价优先于镜像内置价。
 
+## 即梦个人渠道
+
+[接入与验收](seedance-jimeng-cli-plan.md)覆盖 Cube 当前的 Seedance 2.0 和 2.5。默认不启用。服务只与 relay 共享专用网络，CLI 需要出网，不发布宿主端口。即梦成功时 Cube 记录 0 积分，账号仍会消耗即梦积分。切到官方时按官方渠道现价结算。
+
+1. 保留原有 `doubao` 渠道和模型价格。为本人分配独立中转 Token，在受保护的 `.env` 中配置 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）和 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。不要用共用的空间 Key。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
+2. 将 [jimeng](jimeng/) 目录放到 Compose 文件旁。用 `docker compose --profile jimeng build jimeng-cli` 在 Linux amd64 构建。容器的 `/data` 由持久卷保存。首次授权在本人终端执行 `docker compose --profile jimeng run --rm --no-deps --entrypoint dreamina-canvas jimeng-cli auth login --no-browser`，按官方登录提示完成浏览器授权，再在同一卷执行 `auth wait`、`auth status` 和 `auth account`。设备码只在本人终端短时使用。不要复制其他机器的 OAuth 文件，不要把登录输出放入工单、仓库或日志。
+3. 在 `.env` 设置 `JIMENG_OWNER` 为个人 userId、`JIMENG_PROJECT` 为专用画布 ID。执行 `docker compose --profile jimeng up -d --no-deps jimeng-cli`。用同一卷重启验证登录态，确认 `/ready` 为 204 后再更新 relay。单卷仅允许一个工作进程，默认两条在途，下载缓存保留 24 小时，不删除账号作品。
+4. 新建独立分组和类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。两个模型分别用 `jimeng-cli::doubao-seedance-2-0-260128` 和 `jimeng-cli::doubao-seedance-2-5-260628` 设置插件专属表达式 `tier("jimeng_free", 0)`。只在本人 Token 的 auto 分组列表中将该组排在原官方组之前，不改全局 auto 顺序。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
+5. 先用该 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细，再验证同用户其他 Token 无法读取。停用时先移除本人 Token 的即梦组，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
+
+安全检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和 [REST API](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)。回归覆盖跨 Token 访问、过期授权、重放、请求篡改、私网地址和下载中断。Linux 登录持久化及真实官方扣费仍需在授权环境验收。
+
 ## 后续升级
 
 在 GitHub Actions 运行 `Build release image (GHCR)`。核对发布版本的数据库要求。中转账号无 DDL 权限，表结构有变化时要先准备并执行对应增量 SQL。首次建表文件不可在已用库上重跑。
