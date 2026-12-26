@@ -162,9 +162,12 @@ func publicIP(addr netip.Addr) bool {
 }
 
 var mediaClient = &http.Client{
-	Timeout:       45 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true,
+	Transport: &http.Transport{
+		DisableCompression:    true,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil || port != "443" {
@@ -247,7 +250,8 @@ func fileBrand(header []byte) string {
 func sourceFile(ctx context.Context, m material, dir string, index int, model string) (string, error) {
 	kind, raw := m.media()
 	var reader io.Reader
-	if strings.HasPrefix(raw, "data:") {
+	inline := strings.HasPrefix(raw, "data:")
+	if inline {
 		header, data, ok := strings.Cut(raw, ",")
 		if !ok || !strings.HasPrefix(header, "data:"+kind+"/") || !strings.HasSuffix(header, ";base64") {
 			return "", errors.New("invalid data URL")
@@ -258,6 +262,13 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 			return "", errors.New("invalid reference URL")
 		}
+		timeout := 45 * time.Second
+		if kind == "video" {
+			// Allow a 200 MiB clip over a 5 Mbit/s link, including setup.
+			timeout = 6 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 		if err != nil {
 			return "", err
@@ -295,7 +306,7 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 	ext := map[string]string{"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4", "video/webm": "webm", "audio/wave": "wav", "audio/mpeg": "mp3"}[mime]
 	// An official-only image is replayable only after the whole download
 	// succeeds and stays within the provider's size limit.
-	if kind == "image" && ext == "" && !strings.HasPrefix(raw, "data:") {
+	if kind == "image" && ext == "" && !inline {
 		const maxImage = 30 << 20
 		n, err := io.Copy(io.Discard, io.LimitReader(reader, maxImage+1-int64(len(header))))
 		size := n + int64(len(header))
@@ -311,7 +322,7 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		switch fileBrand(header) {
 		case "qt  ":
 			mime, ext = "video/quicktime", "mov"
-		case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9":
+		case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9", "avc1", "dash":
 			if ext == "" {
 				mime, ext, officialOnly = "video/mp4", "mp4", true
 			}
@@ -344,11 +355,16 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 	if size > limit {
 		return "", errors.New("reference exceeds limit")
 	}
-	if kind == "video" && (officialOnly || size > profile.video) {
-		if !validMP4(path) {
+	if ext == "mp4" || ext == "mov" {
+		if !checkMP4(path, true) {
 			return "", errors.New("invalid reference video")
 		}
-		return "", errReferenceUnsupported
+		if officialOnly || size > profile.video {
+			if inline {
+				return "", errors.New("unsupported inline video")
+			}
+			return "", errReferenceUnsupported
+		}
 	}
 	return path, nil
 }

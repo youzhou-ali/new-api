@@ -1,5 +1,5 @@
-// Only accept requests that can also be replayed on the same official model.
 // Rejected candidates leave the original request to Doubao or Alibaba.
+// The bridge checks media bytes and prevents replay of CLI-only inputs.
 const SEED20 = { seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3, audioOnly: false };
 const SEED25 = { seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, audioOnly: true };
 const FLASH = { ...SEED25, total: 20, images: 10, videos: 5, audio: 5 };

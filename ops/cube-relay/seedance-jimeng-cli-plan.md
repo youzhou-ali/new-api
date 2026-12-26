@@ -58,7 +58,11 @@
 
 HappyWan 的 2–3 秒、单尾帧、单独音频参考和指定编辑或延长模式都交给百炼。明确指定供应商选项时，保留完整请求。百炼返回的总时长可能包含输入视频，Cube 只展示成片时长。
 
-桥接在上传前逐项检查素材。Seedance 2.0、Fast 和 Mini 的即梦参考视频上限是 50 MiB。超过该限制、仍在[方舟上限](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)内的 MP4 或 MOV 只切一次官方。只有 ISO 品牌的 MP4，以及通过 HTTPS 提交的 GIF、BMP、TIFF、HEIC 和 HEIF 也走同模型官方渠道。2.6 系列和 [HappyWan](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 不接受 WebM，不再触发付费重提。私网地址、下载失败、无法识别的文件和超过两端限制的素材直接失败。即便前一项需要切换，后续素材的失败也会阻止这次切换。
+桥接在上传或付费重提前逐项检查素材，即梦登录失效时也要检查。单个参考视频的 HTTPS 下载限时 6 分钟，图片、音频仍为 45 秒。私网地址、下载失败、无法识别、封装截断和超过两端限制的素材直接失败。即便前一项需要切换，后续素材的失败也会阻止这次切换。
+
+Seedance 2.0、Fast 和 Mini 的即梦参考视频上限是 50 MiB。超过该限制、仍在[方舟上限](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)内的公网 MP4 或 MOV 只切一次官方。仅含 ISO、`avc1` 或 `dash` 品牌的完整 MP4，以及通过 HTTPS 提交的 GIF、BMP、TIFF、HEIC 和 HEIF 也走同模型官方渠道。参考视频允许最后一个 `mdat` 延伸至文件末尾，或完整封装后附带不足 8 字节的尾部数据。生成结果仍须通过严格的完整性检查。
+
+方舟和[百炼](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference)的参考视频要求与即梦不同。已进入桥接的 Base64 视频和 WebM 仅在即梦支持时生成，失败后不付费重提，重启后仍保留该限制。2.6 系列和 HappyWan 不接受 WebM。
 
 ## 接入位置
 
