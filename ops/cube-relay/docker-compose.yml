@@ -28,6 +28,7 @@ services:
       # 不开 BATCH_UPDATE_ENABLED：它把扣费攒在内存里，退出时不落库，每次重启都会丢账。
       NODE_NAME: cube-relay
       JIMENG_CLI_TOKEN_ID: ${JIMENG_CLI_TOKEN_ID:-}
+      JIMENG_CLI_SHARED: ${JIMENG_CLI_SHARED:-false}
       JIMENG_CLI_URL: http://jimeng-cli:8197
       RELAY_RESPONSE_HEADER_TIMEOUT: "240"
       VOLCENGINE_SPEECH_ACCESS_KEY_ID: ${VOLCENGINE_SPEECH_ACCESS_KEY_ID:-}

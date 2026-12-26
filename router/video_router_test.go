@@ -682,6 +682,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	system_setting.TaskPublicAddress = "https://relay.example.com"
 	t.Cleanup(func() { system_setting.TaskPublicAddress = prevAddress })
 	t.Setenv("JIMENG_CLI_URL", privateURL)
+	t.Setenv("JIMENG_CLI_SHARED", "false")
 	t.Setenv("JIMENG_CLI_TOKEN_ID", "41")
 	for _, channel := range []struct{ plugin, base, models, group string }{
 		{service.JimengCLI, privateURL, strings.Join(personal, ","), "personal"},
@@ -1159,4 +1160,67 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	}
 	assert.Equal(t, beforeStaged, staged)
 	assert.Equal(t, beforeExpiry+len(personal), official)
+
+	t.Run("shared channel in the official group", func(t *testing.T) {
+		t.Setenv("JIMENG_CLI_TOKEN_ID", "")
+		t.Setenv("JIMENG_CLI_URL", privateURL)
+		pricing(variants)
+		fallback = false
+		var shared model.Channel
+		require.NoError(t, model.DB.Where("name = ?", service.JimengCLI).First(&shared).Error)
+		shared.Group, shared.Priority = "default", common.GetPointer(int64(1))
+		require.NoError(t, shared.Update())
+		model.InitChannelCache()
+		for _, key := range []string{"first", "second"} {
+			token := model.Token{UserId: user.Id, Key: key, Group: "default", RemainQuota: user.Quota, ExpiredTime: -1,
+				ModelLimitsEnabled: true, ModelLimits: seed20 + ",happywan"}
+			require.NoError(t, model.DB.Create(&token).Error)
+		}
+		before := staged
+		submit("first", silent)
+		assert.Equal(t, before, staged)
+		t.Setenv("JIMENG_CLI_SHARED", "invalid")
+		assert.False(t, service.JimengEnabledForToken(42))
+		t.Setenv("JIMENG_CLI_SHARED", "true")
+		assert.False(t, service.JimengEnabledForToken(0))
+		t.Setenv("JIMENG_CLI_TOKEN_ID", "42")
+		assert.False(t, service.JimengEnabledForToken(42))
+		assert.False(t, service.JimengEnabledForToken(43))
+		t.Setenv("JIMENG_CLI_TOKEN_ID", "")
+		send("first", "/v1/videos", strings.Replace(silent, seed20, seed25, 1), http.StatusForbidden)
+		send("owner", "/v1/videos", silent, http.StatusUnauthorized)
+		for _, key := range []string{"first", "second"} {
+			id := submit(key, silent)
+			service.RunTaskPollingOnce(t.Context(), nil)
+			got, found, err := model.GetByTaskId(user.Id, id)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, service.JimengCLI, string(got.Platform))
+			assert.Zero(t, got.Quota)
+			assert.True(t, got.PrivateData.TokenBound)
+			path := "/v1/videos/" + id + "/content"
+			assert.Equal(t, "personal-video", send(key, path, "", 200))
+			if key == "first" {
+				send("second", path, "", 404)
+			}
+		}
+		assert.Equal(t, before+2, staged)
+		beforeOfficial := official
+		direct := submit("second", strings.Replace(silent, `"ratio"`, `"seed":0,"ratio"`, 1))
+		assert.Equal(t, beforeOfficial+1, official)
+		assert.Equal(t, before+2, staged)
+		fallback = true
+		parent := submit("second", wan)
+		for range 3 {
+			service.RunTaskPollingOnce(t.Context(), nil)
+		}
+		assert.Equal(t, beforeOfficial+2, official)
+		assert.Contains(t, officialBody, `"model":"happywan"`)
+		assert.Contains(t, send("second", "/v1/tasks/"+direct+"/artifacts", "", 200), "?access=")
+		path := "/v1/tasks/" + parent + "/artifacts/last_frame/content"
+		t.Setenv("JIMENG_CLI_SHARED", "false")
+		assert.Equal(t, "official-frame", send("second", path, "", 200))
+		send("first", path, "", 404)
+		send("first", "/v1/videos/task_jm_"+strings.TrimPrefix(parent, "task_")+"/content", "", 404)
+	})
 }

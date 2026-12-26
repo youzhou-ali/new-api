@@ -266,7 +266,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	exprStr, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
 	if pluginKey == service.JimengCLI {
-		if service.JimengOfficialPlugin(modelName) == "" || !service.JimengOwner(info.TokenId) ||
+		if service.JimengOfficialPlugin(modelName) == "" || !service.JimengEnabledForToken(info.TokenId) ||
 			info.ChannelBaseUrl == "" || info.ChannelBaseUrl != service.JimengURL() || info.ChannelSetting.Proxy != "" ||
 			info.UpstreamModelName != modelName || c.Request.URL.Path != "/v1/videos" {
 			return nil, service.TaskErrorWrapperLocal(errors.New("personal video channel unavailable"), "invalid_channel", http.StatusForbidden)
