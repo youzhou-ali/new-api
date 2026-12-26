@@ -12,17 +12,17 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 模型表达式按美元计价。美元报价直接填写，人民币报价除以 7 后填写，保留原计费单位。新增 Seedance 时分别核对每个分辨率下有、无视频输入的每百万 Token 价格。升级后检查 `/api/status` 的币种、汇率和额度比例，再通过 `/api/pricing` 核对实际表达式。站点显式定价优先于镜像内置价。
 
-## 即梦个人渠道
+## 即梦 CLI 渠道
 
 [接入与验收](seedance-jimeng-cli-plan.md)列出 7 个 Seedance 版本及 HappyWan 的能力范围。默认不启用，只加入已合并并通过验收的模型。服务只与 relay 共享专用网络，CLI 需要出网，不发布宿主端口。即梦成功时 Cube 记录 0 积分，账号仍会消耗即梦积分。切到官方时按官方渠道现价结算。
 
-1. 保留原有 `doubao`（Seedance）、`alibaba`（HappyWan）渠道和模型价格。为本人分配独立中转 Token，在受保护的 `.env` 中配置 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）和 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。不要用共用的空间 Key。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
+1. 保留原有 `doubao`（Seedance）、`alibaba`（HappyWan）渠道和模型价格。在受保护的 `.env` 中配置 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。专用模式只填 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）。共享模式设置 `JIMENG_CLI_SHARED=true` 并留空 ID，所有获准使用该渠道分组和模型的 Token 共用账号积分与画布，账号可见素材和成片。两项同时启用、开关值非法或两项均未启用时均不选即梦。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
 2. 将 [jimeng](jimeng/) 目录放到 Compose 文件旁。用 `docker compose --profile jimeng build jimeng-cli` 在 Linux amd64 构建。容器的 `/data` 由持久卷保存。首次授权在本人终端执行 `docker compose --profile jimeng run --rm --no-deps --entrypoint dreamina-canvas jimeng-cli auth login --no-browser`，按官方登录提示完成浏览器授权，再在同一卷执行 `auth wait`、`auth status` 和 `auth account`。设备码只在本人终端短时使用。不要复制其他机器的 OAuth 文件，不要把登录输出放入工单、仓库或日志。
 3. 在 `.env` 设置 `JIMENG_OWNER` 为个人 userId、`JIMENG_PROJECT` 为专用画布 ID。执行 `docker compose --profile jimeng up -d --no-deps jimeng-cli`。用同一卷重启验证登录态，确认 `/ready` 为 204 后再更新 relay。单卷仅允许一个工作进程，默认两条在途，下载缓存保留 24 小时，不删除账号作品。
-4. 新建独立分组和类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。每个启用的模型按 `jimeng-cli::<模型 ID>`（如 `jimeng-cli::happywan`）单独设置插件专属表达式 `tier("jimeng_free", 0)`。核对本人可选分组、分组倍率和 Token 的分组数量上限。只在本人 Token 的 auto 分组列表中将该组排在原官方组之前，保留原有组及顺序，不改全局 auto 顺序。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
-5. 对每个启用的模型，用该 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细。核对实际命中的插件、即梦作品扣分、零额记录及无官方重提，再验证同用户其他 Token 无法读取。停用时先移除本人 Token 的即梦组，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
+4. 新建类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。每个启用的模型按 `jimeng-cli::<模型 ID>`（如 `jimeng-cli::happywan`）单独设置插件专属表达式 `tier("jimeng_free", 0)`。共享模式将渠道加入已提供相应模型的官方分组，仅提高即梦渠道的优先级，保留原有官方渠道、分组、Token 和模型权限。专用模式使用独立分组，核对本人可选分组、分组倍率和分组数量上限，只在本人 Token 的 auto 列表中将该组排在原官方组之前。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
+5. 对每个启用的模型，用限额 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细。核对实际命中的插件、即梦作品扣分、零额记录及无官方重提，再验证同用户其他 Token 无法读取。停用时先撤回即梦选路，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
 
-个人视频在 `/v1/responses` 和产物列表中返回需要原 Token 的下载链接。客户端用原来的 Bearer 请求头下载，不要给链接附加凭据。匿名签名和后台管理员预览均不能代替原 Token。其他渠道的非个人任务仍可使用原签名链接。
+即梦视频及其官方重提任务在 `/v1/responses` 和产物列表中返回需要原 Token 的下载链接。客户端用原来的 Bearer 请求头下载，不要给链接附加凭据。匿名签名和后台管理员预览均不能代替原 Token。共享模式下直接走官方的请求仍可使用原签名链接。同一个 Token 内无法区分不同的 Cube 成员。
 
 两个并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。重启后重新观察 15 分钟，24 小时上限仍按原始开始时间计算。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
 
@@ -32,9 +32,9 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r4` 镜像 ID 一致。旧桥接也会返回 `/ready` 204，但不支持提取尾帧。核对容器内 FFmpeg 可执行。用原 Token 重复下载视频和所请求的尾帧，比对摘要。检查静音结果没有音轨、缺省保留原片，尾帧与最后显示帧一致。指定 `watermark=false` 时检查原片是否有可见水印，若有则撤回对应模型的个人优先级。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
 
-升级前用普通用户视角保存 `/api/pricing` 中这 8 个模型的官方价格。即使不启用个人渠道，共享模型也会校验官方表达式的全部 `u()` 字段，包括未命中的分支。优先检查 `billing_plugin_variants` 中官方插件的表达式，无分项时检查模型的 `billing_expr`。对照待发版的官方插件，方舟只用 `tokens`、`resolution`、`video_input`，百炼 HappyWan 只用 `seconds`、`resolution`。特别核对依赖站点配置的 Fast 和 Mini。缺价或字段不兼容时保留现有版本。升级后再比对官方分项和普通 Token 的可用模型，通过后才把扩展加入个人组。不能把即梦零价填到模型级。
+升级前用普通用户视角保存 `/api/pricing` 中这 8 个模型的官方价格。即使不启用即梦渠道，共享模型也会校验官方表达式的全部 `u()` 字段，包括未命中的分支。优先检查 `billing_plugin_variants` 中官方插件的表达式，无分项时检查模型的 `billing_expr`。对照待发版的官方插件，方舟只用 `tokens`、`resolution`、`video_input`，百炼 HappyWan 只用 `seconds`、`resolution`。特别核对依赖站点配置的 Fast 和 Mini。缺价或字段不兼容时保留现有版本。升级后再比对官方分项和普通 Token 的可用模型，通过后才把扩展加入个人组。不能把即梦零价填到模型级。
 
-**撤回时，从本人 Token 的 auto 分组中移除即梦组，恢复原有组顺序。保留当前镜像、桥接、渠道和密钥。** 在途任务继续轮询，已切到百炼的 HappyWan 用原任务号查询和下载。#27 只认识方舟子任务，直接换回该镜像会使百炼子任务的原 ID 失效，已扣费用也不会因此退回。
+**撤回时，共享模式将即梦渠道移入无用户的独立分组，专用模式从本人 Token 的 auto 分组中移除即梦组并恢复原有组顺序。保留当前镜像、桥接、渠道和密钥。** 在途任务继续轮询，已切到百炼的 HappyWan 用原任务号查询和下载。#27 只认识方舟子任务，直接换回该镜像会使百炼子任务的原 ID 失效，已扣费用也不会因此退回。
 
 换镜像前同时核对目标镜像和 `update.sh` 健康检查失败时会恢复的镜像。只要其中一个不识别百炼子任务，就要先停止即梦接单，确认所有即梦父任务及 `task_jm_*` 百炼子任务已结清，取回所需成片且下载保留期已结束。仍需按原 ID 下载时保留兼容版本。误回退后恢复兼容镜像并按原 ID 核查，不重发生成或恢复数据库。
 

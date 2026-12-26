@@ -38,8 +38,21 @@ func JimengURL() string {
 	return raw
 }
 
-func JimengOwner(tokenID int) bool {
-	return tokenID > 0 && strconv.Itoa(tokenID) == os.Getenv("JIMENG_CLI_TOKEN_ID")
+// JimengEnabledForToken is an extra routing gate after normal token, group and
+// model checks. Conflicting settings must never broaden an existing rollout.
+func JimengEnabledForToken(tokenID int) bool {
+	if tokenID <= 0 {
+		return false
+	}
+	owner := os.Getenv("JIMENG_CLI_TOKEN_ID")
+	switch os.Getenv("JIMENG_CLI_SHARED") {
+	case "true":
+		return owner == ""
+	case "", "false":
+		return owner == strconv.Itoa(tokenID)
+	default:
+		return false
+	}
 }
 
 var JimengClient = &http.Client{
@@ -49,7 +62,7 @@ var JimengClient = &http.Client{
 }
 
 func JimengReady(c *gin.Context) bool {
-	if !JimengOwner(c.GetInt("token_id")) || JimengURL() == "" || c.Request.URL.Path != "/v1/videos" {
+	if !JimengEnabledForToken(c.GetInt("token_id")) || JimengURL() == "" || c.Request.URL.Path != "/v1/videos" {
 		return false
 	}
 	const checked = "jimeng_bridge_ready"
@@ -87,14 +100,18 @@ func JimengOfficialPlugin(name string) string {
 	}
 }
 
-// Persist the access rule even when the original request went directly to
-// the official provider or the owner configuration is later removed.
+// Always protect the bridge job and its internal replay. Only a dedicated
+// token changes the download policy of direct official requests.
 func BindPersonalVideoToken(task *model.Task) bool {
 	if task.Platform == JimengCLI {
 		return true
 	}
 	plugin := JimengOfficialPlugin(task.Properties.OriginModelName)
-	return plugin != "" && string(task.Platform) == plugin && JimengOwner(task.PrivateData.TokenId)
+	if plugin == "" || string(task.Platform) != plugin {
+		return false
+	}
+	dedicated := os.Getenv("JIMENG_CLI_TOKEN_ID") != "" && JimengEnabledForToken(task.PrivateData.TokenId)
+	return dedicated || strings.HasPrefix(task.TaskID, officialPrefix)
 }
 
 // API tokens can share a New API user. Neither a sibling token nor an
@@ -185,7 +202,7 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 		return err
 	}
 	if !found {
-		if JimengOfficialHandler == nil || JimengOfficialPlugin(task.Properties.OriginModelName) == "" || !JimengOwner(task.PrivateData.TokenId) || baseURL == "" || baseURL != JimengURL() {
+		if JimengOfficialHandler == nil || JimengOfficialPlugin(task.Properties.OriginModelName) == "" || !JimengEnabledForToken(task.PrivateData.TokenId) || baseURL == "" || baseURL != JimengURL() {
 			result.Status = model.TaskStatusFailure
 			result.Reason = "Official fallback is not configured"
 			return nil
