@@ -57,6 +57,7 @@ type job struct {
 	ServiceCode                         int
 	Claimed                             bool
 	CLIOnly                             bool `json:",omitempty"`
+	Mute                                bool `json:",omitempty"`
 }
 
 func (j *job) finish(status, reason string) {
@@ -168,6 +169,7 @@ func (s *server) enqueue(id string, b []byte, r request) (job, error) {
 		return job{}, err
 	}
 	j := job{result: result{ID: id, Status: "staged", Seconds: r.Seconds, Size: r.Size}, Digest: digest, Created: time.Now().Unix()}
+	j.Mute = r.Metadata.Audio != nil && !*r.Metadata.Audio
 	if err = atomicWrite(s.path(id, ".sealed"), s.seal.Seal(nil, nil, b, []byte(id))); err != nil {
 		return job{}, err
 	}
@@ -413,6 +415,8 @@ func (s *server) step() error {
 		}
 		if j.Ended > 0 && time.Since(time.Unix(j.Ended, 0)) > 24*time.Hour {
 			os.Remove(s.path(j.ID, ".mp4"))
+			os.Remove(s.path(j.ID, ".partial.mp4"))
+			os.Remove(s.path(j.ID, ".muted.mp4"))
 			os.Remove(s.path(j.ID, ".sealed"))
 		}
 		if j.Status == "running" {

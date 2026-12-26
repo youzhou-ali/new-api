@@ -823,6 +823,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		return video.ID
 	}
 	const text = `{"model":"doubao-seedance-2-0-260128","prompt":"water","seconds":6,"size":"1080p","metadata":{"ratio":"9:16"}}`
+	const silent = `{"model":"doubao-seedance-2-0-260128","prompt":"water","seconds":6,"size":"1080p","metadata":{"ratio":"9:16","generate_audio":false}}`
 	pricing(variants)
 	send("owner", "/v1/videos", text, 400)
 	assert.Zero(t, staged)
@@ -844,7 +845,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Equal(t, user.Quota, balance.Quota)
 	assert.Zero(t, official)
 	fallback = true
-	parent := submit("owner", strings.Replace(text, seed20, seed25, 1))
+	parent := submit("owner", strings.Replace(silent, seed20, seed25, 1))
 	stagedParent, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -870,7 +871,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.NotContains(t, completed, "official.mp4")
 	assert.Equal(t, "official-video", send("owner", "/v1/videos/"+parent+"/content", "", 200))
 	send("sibling", "/v1/videos/"+parent+"/content", "", 404)
-	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16"}`, officialBody)
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16","generate_audio":false}`, officialBody)
 	task, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -884,7 +885,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	require.NoError(t, model.DB.First(&balance, user.Id).Error)
 	assert.Equal(t, user.Quota-child.Quota, balance.Quota)
 	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(child.TaskID, "task_"), "", 404)
-	publicVideo := submit("sibling", text)
+	publicVideo := submit("sibling", silent)
+	assert.Contains(t, officialBody, `"generate_audio":false`)
 	direct := submit("owner", strings.Replace(text, `"ratio":"9:16"`, `"ratio":"9:16","seed":0,"generate_audio":false`, 1))
 	send("sibling", "/v1/videos/"+direct, "", 400)
 	send("sibling", "/v1/responses/resp_"+strings.TrimPrefix(direct, "task_"), "", 404)
@@ -950,9 +952,9 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	send("owner", "/v1/videos", strings.Replace(text, seed20, "happywan", 1), 400)
 	variants["jimeng-cli::happywan"] = `tier("jimeng_free", 0)`
 	pricing(variants)
-	// All new models support the same Cube request, with zero billing.
-	for _, name := range personal[2:] {
-		body := strings.Replace(strings.Replace(text, seed20, name, 1), "1080p", "720p", 1)
+	// Silent requests still use the personal channel on every supported model.
+	for _, name := range personal {
+		body := strings.Replace(strings.Replace(silent, seed20, name, 1), "1080p", "720p", 1)
 		id := submit("owner", body)
 		assert.JSONEq(t, body, originalBody)
 		service.RunTaskPollingOnce(t.Context(), nil)
@@ -965,6 +967,26 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		assert.Equal(t, "personal-video", send("owner", "/v1/videos/"+id+"/content", "", 200))
 		send("sibling", "/v1/videos/"+id+"/content", "", 404)
 	}
+	for _, fields := range []map[string]string{
+		{"ratio": "9:16", "generate_audio": "false"},
+		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
+	} {
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		fields["model"], fields["prompt"], fields["seconds"], fields["size"] = seed20, "water", "6", "1080p"
+		for key, value := range fields {
+			require.NoError(t, writer.WriteField(key, value))
+		}
+		require.NoError(t, writer.Close())
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer sk-owner")
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		require.Equal(t, 200, out.Code, out.Body.String())
+		assert.JSONEq(t, silent, originalBody)
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
 	require.NoError(t, model.DB.First(&balance, user.Id).Error)
 	assert.Equal(t, beforeFailure, balance.Quota)
 	assert.Equal(t, 6, official)
@@ -972,7 +994,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	fallbackReason = "reference_unsupported"
 	// A paid HappyWan retry must reach Bailian once, preserve the original
 	// task ID, and report output seconds only, even for a video reference.
-	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720p","metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
+	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720p","generate_audio":false,"metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
 	parent = submit("owner", wan)
 	startClaims := claimed
 	service.RunTaskPollingOnce(t.Context(), nil)
@@ -990,7 +1012,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	}
 	assert.Equal(t, 7, official)
 	assert.Equal(t, startClaims+1, claimed)
-	assert.JSONEq(t, `{"model":"happywan","input":{"prompt":"water","media":[{"type":"reference_video","url":"https://cdn.example.org/clip"}]},"parameters":{"duration":6,"resolution":"720P","ratio":"9:16"}}`, officialBody)
+	assert.JSONEq(t, `{"model":"happywan","input":{"prompt":"water","media":[{"type":"reference_video","url":"https://cdn.example.org/clip"}]},"parameters":{"duration":6,"resolution":"720P","ratio":"9:16","audio":false}}`, officialBody)
 	video = "/v1/videos/" + parent
 	completed = send("owner", video, "", 200)
 	assert.Contains(t, completed, `"id":"`+parent+`"`)
@@ -1023,8 +1045,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid official task binding")
 	// Valid vendor-only options and short clips must go directly to Bailian.
 	for _, request := range []string{
-		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9"}}`,
-		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","generate_audio":false}}`,
+		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9","generate_audio":false}}`,
 		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/frame.png"}}]}}`,
 		`{"model":"happywan","prompt":"water","metadata":{"reference_task_type":"edit","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
 	} {

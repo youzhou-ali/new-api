@@ -30,7 +30,7 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 ### 视频扩展发布与回退
 
-先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r2` 镜像 ID 一致。旧桥接也会返回 `/ready` 204，但只支持两个模型。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
+先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r3` 镜像 ID 一致。旧桥接也会返回 `/ready` 204，但不支持静音。核对容器内 FFmpeg 可执行，分别验证 `generate_audio=false` 的成片没有音轨，和不传该参数时保留原片。用原 Token 重复下载并比对摘要。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
 
 升级前用普通用户视角保存 `/api/pricing` 中这 8 个模型的官方价格。即使不启用个人渠道，共享模型也会校验官方表达式的全部 `u()` 字段，包括未命中的分支。优先检查 `billing_plugin_variants` 中官方插件的表达式，无分项时检查模型的 `billing_expr`。对照待发版的官方插件，方舟只用 `tokens`、`resolution`、`video_input`，百炼 HappyWan 只用 `seconds`、`resolution`。特别核对依赖站点配置的 Fast 和 Mini。缺价或字段不兼容时保留现有版本。升级后再比对官方分项和普通 Token 的可用模型，通过后才把扩展加入个人组。不能把即梦零价填到模型级。
 
