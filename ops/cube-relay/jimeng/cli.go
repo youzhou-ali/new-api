@@ -174,6 +174,11 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 	if officialOnly {
 		return receipt{}, "reference_unsupported"
 	}
+	if j.Mute {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			return receipt{}, "audio_removal_failed"
+		}
+	}
 	var ids []string
 	for i, path := range paths {
 		m := r.Metadata.Content[i]
@@ -336,13 +341,37 @@ func (s *server) poll(j *job) {
 	if !validMP4(dest) {
 		tmp := s.path(j.ID, ".partial.mp4")
 		os.Remove(tmp)
+		defer os.Remove(tmp)
 		_, c = s.call("resource", "download", res.ResourceID, "--project-id", s.project, "--output", tmp)
-		if c != 0 || !validMP4(tmp) || os.Rename(tmp, dest) != nil {
-			os.Remove(tmp)
+		if c != 0 || !validMP4(tmp) {
+			return
+		}
+		if j.Mute {
+			muted := s.path(j.ID, ".muted.mp4")
+			defer os.Remove(muted)
+			if !removeAudio(s.ctx, tmp, muted) {
+				// The generation already succeeded. Never replay or publish the original.
+				j.finish("failed", "audio_removal_failed")
+				return
+			}
+			tmp = muted
+		}
+		if os.Rename(tmp, dest) != nil {
 			return
 		}
 	}
 	j.finish("succeeded", "")
+}
+
+// The CLI cannot disable audio during generation. Copy only the video packets.
+func removeAudio(parent context.Context, src, dest string) bool {
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y",
+		"-protocol_whitelist", "file", "-f", "mov", "-i", src, "-map", "0:V:0",
+		"-c:v", "copy", "-an", "-map_chapters", "-1", "-movflags", "+faststart", dest)
+	cmd.Env = []string{}
+	return cmd.Run() == nil && validMP4(dest)
 }
 
 func activeState(state string) bool {

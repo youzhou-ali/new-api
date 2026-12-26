@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +196,7 @@ func TestVideoProfiles(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			r := request{Model: tc.id, Size: tc.size, Seconds: tc.seconds, Prompt: "water"}
 			r.Metadata.Ratio = "3:4"
+			r.Metadata.Audio = new(false)
 			model, mode, ok := r.spec()
 			require.True(t, ok)
 			assert.Equal(t, tc.model, model)
@@ -731,6 +734,89 @@ esac
 	require.Len(t, attempts, 2)
 	assert.Contains(t, attempts[0], "--resource-id")
 	assert.Equal(t, attempts[0], attempts[1])
+}
+
+func TestVideoAudioAfterRestart(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("media integration requires ffmpeg")
+	}
+	original := t.TempDir() + "/original.mp4"
+	cmd := exec.Command(ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=5",
+		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=5", "-c:v", "mpeg4", "-c:a", "aac", original)
+	require.NoError(t, cmd.Run())
+	raw, err := os.ReadFile(original)
+	require.NoError(t, err)
+	streams := func(path string) []string {
+		t.Helper()
+		out, err := exec.Command(ffmpeg, "-v", "error", "-i", path, "-map", "0:v", "-map", "0:a?", "-c", "copy", "-f", "streamhash", "-").Output()
+		require.NoError(t, err)
+		// FFmpeg 9 adds comment headers to streamhash.
+		return slices.DeleteFunc(strings.Split(strings.TrimSpace(string(out)), "\n"), func(line string) bool {
+			return strings.HasPrefix(line, "#")
+		})
+	}
+	hashes := streams(original)
+	require.Len(t, hashes, 2)
+	for _, tc := range []struct {
+		name, audio string
+		fail        bool
+	}{
+		{"silent", "false", false}, {"with sound", "true", false}, {"default", "", false}, {"remux failure", "false", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := bridgeForTest(t)
+			body := testPayload
+			if tc.audio != "" {
+				body = strings.Replace(body, `"ratio":`, `"generate_audio":`+tc.audio+`,"ratio":`, 1)
+			}
+			require.Equal(t, 202, bridgeRequest(s, "", body, s.key).Code)
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			j.Status, j.Submit, j.Reserved = "running", "original-submit", 20
+			require.NoError(t, s.save(j))
+			restarted, err := newServer(t.Context(), s.dir, s.key)
+			require.NoError(t, err)
+			restarted.binary = s.dir + "/test-cli"
+			require.NoError(t, os.WriteFile(s.dir+"/original.mp4", raw, 0600))
+			require.NoError(t, os.WriteFile(restarted.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+ "operation status") echo '{"ok":true,"data":{"state":"succeeded","resources":[{"state":"succeeded","resourceId":"r"}]}}';;
+ "resource get") echo '{"ok":true,"data":{"status":"success","creditsAmount":18}}';;
+ "resource download") cp "$(dirname "$0")/original.mp4" "$7" && echo '{"ok":true}';;
+ *) exit 1;;
+esac
+`), 0700))
+			if tc.fail {
+				require.NoError(t, os.WriteFile(s.dir+"/ffmpeg", []byte("#!/bin/sh\nexit 1\n"), 0700))
+				t.Setenv("PATH", s.dir+":"+os.Getenv("PATH"))
+			}
+			require.NoError(t, restarted.step())
+			j, err = restarted.read(testID)
+			require.NoError(t, err)
+			require.NotNil(t, j.Spent)
+			assert.Equal(t, int64(18), *j.Spent)
+			assert.Equal(t, 409, bridgeRequest(restarted, "/claim", "", s.key).Code)
+			assert.NoFileExists(t, s.path(testID, ".partial.mp4"))
+			assert.NoFileExists(t, s.path(testID, ".muted.mp4"))
+			if tc.fail {
+				assert.Equal(t, "failed", j.Status)
+				assert.Equal(t, "audio_removal_failed", j.Reason)
+				assert.NoFileExists(t, s.path(testID, ".mp4"))
+				return
+			}
+			require.Equal(t, "succeeded", j.Status, j.Reason)
+			path := s.path(testID, ".mp4")
+			if tc.audio == "false" {
+				assert.Equal(t, hashes[:1], streams(path), "exact video packets, no audio")
+			} else {
+				b, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, raw, b)
+			}
+		})
+	}
 }
 
 func TestDownloadRequiresCompleteMedia(t *testing.T) {

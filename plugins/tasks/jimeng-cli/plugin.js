@@ -20,7 +20,7 @@ export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.1.0",
+  version: "1.2.0",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
   description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
@@ -79,8 +79,11 @@ function decodeRequest(ctx) {
   check(profile.sizes.includes(size));
   const ratio = param("ratio");
   check(ratio === undefined || RATIOS.includes(ratio));
-  const audio = param("generate_audio");
-  check(audio === undefined || audio === true || (form && req.generate_audio === "true"));
+  let audio = param("generate_audio");
+  if (form && (req.generate_audio === "true" || req.generate_audio === "false")) {
+    audio = req.generate_audio === "true";
+  }
+  check(audio === undefined || typeof audio === "boolean");
 
   let content = param("content") ?? [];
   if (form && typeof req.content === "string") content = JSON.parse(req.content);
@@ -125,7 +128,7 @@ function decodeRequest(ctx) {
   const metadata = {};
   if (ratio) metadata.ratio = ratio;
   if (refs.length) metadata.content = refs;
-  if (audio !== undefined) metadata.generate_audio = true;
+  if (audio !== undefined) metadata.generate_audio = audio;
   return {
     kind: "submit", model: ctx.model, action: refs.length ? "image_to_video" : "text_to_video",
     requestBody: { model: ctx.model, prompt: req.prompt, seconds, size, metadata },
