@@ -213,7 +213,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// buildSubmitRequest runs during validation and the unreleased plugin
 	// contract exposes this host-generated id to that hook.
 	if replay := service.JimengReplayID(c.Request.Context()); replay != "" {
-		if platform != "doubao" {
+		if official := service.JimengOfficialPlugin(info.OriginModelName); official == "" || string(platform) != official {
 			return nil, service.TaskErrorWrapperLocal(errors.New("official channel required"), "invalid_channel", http.StatusForbidden)
 		}
 		info.PublicTaskID = replay
@@ -266,7 +266,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	exprStr, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
 	if pluginKey == service.JimengCLI {
-		if !service.JimengOwner(info.TokenId) || info.ChannelBaseUrl == "" || info.ChannelBaseUrl != service.JimengURL() || info.ChannelSetting.Proxy != "" || info.UpstreamModelName != modelName || c.Request.URL.Path != "/v1/videos" {
+		if service.JimengOfficialPlugin(modelName) == "" || !service.JimengOwner(info.TokenId) ||
+			info.ChannelBaseUrl == "" || info.ChannelBaseUrl != service.JimengURL() || info.ChannelSetting.Proxy != "" ||
+			info.UpstreamModelName != modelName || c.Request.URL.Path != "/v1/videos" {
 			return nil, service.TaskErrorWrapperLocal(errors.New("personal video channel unavailable"), "invalid_channel", http.StatusForbidden)
 		}
 		price, ok := billing_setting.GetPluginBillingExpr(pluginKey, modelName)

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const JimengCLI = constant.TaskPlatformJimengCLI
@@ -70,17 +72,29 @@ func JimengReady(c *gin.Context) bool {
 	return ready
 }
 
+// JimengOfficialPlugin pins paid replays to the original model's provider.
+// Unknown models must never be retried against a default provider.
+func JimengOfficialPlugin(name string) string {
+	switch name {
+	case "doubao-seedance-2-0-260128", "doubao-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615",
+		"doubao-seedance-2-5-260628", "doubao-seedance-2-5-flash-261115",
+		"doubao-seedance-2-6-261215", "doubao-seedance-2-6-flash-261215":
+		return "doubao"
+	case "happywan":
+		return "alibaba"
+	default:
+		return ""
+	}
+}
+
 // Persist the access rule even when the original request went directly to
 // the official provider or the owner configuration is later removed.
 func BindPersonalVideoToken(task *model.Task) bool {
 	if task.Platform == JimengCLI {
 		return true
 	}
-	if task.Platform != "doubao" || !JimengOwner(task.PrivateData.TokenId) {
-		return false
-	}
-	name := task.Properties.OriginModelName
-	return name == "doubao-seedance-2-0-260128" || name == "doubao-seedance-2-5-260628"
+	plugin := JimengOfficialPlugin(task.Properties.OriginModelName)
+	return plugin != "" && string(task.Platform) == plugin && JimengOwner(task.PrivateData.TokenId)
 }
 
 // API tokens can share a New API user. Neither a sibling token nor an
@@ -147,8 +161,9 @@ func officialID(task *model.Task) string {
 }
 
 func JimengOfficialTask(parent *model.Task) (*model.Task, bool, error) {
+	plugin := JimengOfficialPlugin(parent.Properties.OriginModelName)
 	child, found, err := model.GetByTaskId(parent.UserId, officialID(parent))
-	if found && (child.Platform != "doubao" || child.Properties.OriginModelName != parent.Properties.OriginModelName || child.PrivateData.TokenId != parent.PrivateData.TokenId) {
+	if found && (plugin == "" || string(child.Platform) != plugin || child.Properties.OriginModelName != parent.Properties.OriginModelName || child.PrivateData.TokenId != parent.PrivateData.TokenId) {
 		return nil, false, errors.New("invalid official task binding")
 	}
 	return child, found, err
@@ -159,7 +174,8 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 	if common.Unmarshal(body, &state) != nil || state.Status != "fallback" {
 		return nil
 	}
-	if state.ID != task.TaskID || (state.Reason != "insufficient_credits" && state.Reason != "login_unavailable" && state.Reason != "technical_failure" && state.Reason != "frame_ratio_unsupported") {
+	allowed := []string{"insufficient_credits", "login_unavailable", "technical_failure", "frame_ratio_unsupported", "reference_unsupported"}
+	if state.ID != task.TaskID || !slices.Contains(allowed, state.Reason) {
 		result.Status = model.TaskStatusFailure
 		result.Reason = "Unconfirmed Jimeng failure"
 		return nil
@@ -169,7 +185,7 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 		return err
 	}
 	if !found {
-		if JimengOfficialHandler == nil || !JimengOwner(task.PrivateData.TokenId) || baseURL == "" || baseURL != JimengURL() {
+		if JimengOfficialHandler == nil || JimengOfficialPlugin(task.Properties.OriginModelName) == "" || !JimengOwner(task.PrivateData.TokenId) || baseURL == "" || baseURL != JimengURL() {
 			result.Status = model.TaskStatusFailure
 			result.Reason = "Official fallback is not configured"
 			return nil
@@ -227,7 +243,7 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 		}
 		if !found {
 			result.Status = model.TaskStatusFailure
-			result.Reason = "Official Seedance submission failed (HTTP " + strconv.Itoa(output.Code) + ")"
+			result.Reason = "Official video submission failed (HTTP " + strconv.Itoa(output.Code) + ")"
 			return nil
 		}
 	}
@@ -249,13 +265,30 @@ func projectOfficialStatus(child *model.Task, result *relaycommon.TaskInfo) {
 // Never copy its upstream URL, credentials or usage into the free parent.
 func followJimengOfficial(ctx context.Context, parent, child *model.Task) {
 	var projection struct {
-		Status     string `json:"status"`
-		Duration   int    `json:"duration,omitempty"`
-		Resolution string `json:"resolution,omitempty"`
+		Status     string  `json:"status"`
+		Duration   float64 `json:"duration,omitempty"`
+		Resolution string  `json:"resolution,omitempty"`
 	}
 	_ = common.Unmarshal(parent.Data, &projection)
 	if child.Status == model.TaskStatusSuccess {
-		_ = common.Unmarshal(child.Data, &projection)
+		if child.Platform == "alibaba" {
+			// HappyWan's total duration includes the reference video. Only
+			// expose the output duration, which may include partial seconds.
+			usage := gjson.GetBytes(child.Data, "usage")
+			duration := usage.Get("output_video_duration")
+			if !duration.Exists() {
+				duration = usage.Get("video_duration")
+			}
+			if duration.Type == gjson.Number && duration.Float() > 0 {
+				projection.Duration = duration.Float()
+			}
+			size := strings.TrimSuffix(strings.ToLower(usage.Get("SR").String()), "p")
+			if size == "480" || size == "720" || size == "1080" {
+				projection.Resolution = size + "p"
+			}
+		} else {
+			_ = common.Unmarshal(child.Data, &projection)
+		}
 	}
 	projection.Status = "fallback"
 	data, err := common.Marshal(projection)

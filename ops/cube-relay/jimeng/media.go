@@ -20,7 +20,49 @@ import (
 const (
 	model20    = "doubao-seedance-2-0-260128"
 	model25    = "doubao-seedance-2-5-260628"
+	happyWan   = "happywan"
 	maxPayload = 96 << 20
+)
+
+type mediaLimits struct {
+	seconds, prompt, total, images, videos, audio int
+	allowAudioOnly                                bool
+}
+
+type videoProfile struct {
+	model string
+	sizes []string
+	mediaLimits
+	fileLimits
+}
+
+type fileLimits struct {
+	refImage, video int64
+	webm            bool
+}
+
+var errReferenceUnsupported = errors.New("reference outside canvas limits")
+
+// Keep the same intersection as the public jimeng-cli task plugin. The
+// bridge checks it again before uploading references or reserving credits.
+var (
+	seed20        = mediaLimits{seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3}
+	seed25        = mediaLimits{seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, allowAudioOnly: true}
+	flash         = mediaLimits{seconds: 30, prompt: 15000, total: 20, images: 10, videos: 5, audio: 5, allowAudioOnly: true}
+	wan           = mediaLimits{seconds: 45, prompt: 20000, total: 70, images: 50, videos: 10, audio: 10}
+	files20       = fileLimits{refImage: 50 << 20, video: 50 << 20, webm: true}
+	files25       = fileLimits{refImage: 50 << 20, video: 200 << 20, webm: true}
+	files26       = fileLimits{refImage: 30 << 20, video: 200 << 20}
+	videoProfiles = map[string]videoProfile{
+		model20:                            {"seedance_2.0_vip", []string{"480p", "720p", "1080p", "4k"}, seed20, files20},
+		"doubao-seedance-2-0-fast-260128":  {"seedance_2.0_fast_vip", []string{"480p", "720p"}, seed20, files20},
+		"doubao-seedance-2-0-mini-260615":  {"seedance_2.0_mini", []string{"480p", "720p"}, seed20, files20},
+		model25:                            {"seedance_2.5", []string{"480p", "720p", "1080p"}, seed25, files25},
+		"doubao-seedance-2-5-flash-261115": {"seedance_2.5_flash", []string{"480p", "720p"}, flash, files25},
+		"doubao-seedance-2-6-261215":       {"seedance_2.6", []string{"720p", "1080p", "4k"}, seed25, files26},
+		"doubao-seedance-2-6-flash-261215": {"seedance_2.6_flash", []string{"720p", "1080p"}, flash, files26},
+		happyWan:                           {"dreamina_happywan", []string{"480p", "720p", "1080p"}, wan, files26},
+	}
 )
 
 type source struct {
@@ -59,29 +101,24 @@ type request struct {
 }
 
 func (r *request) spec() (model, mode string, ok bool) {
-	duration, images, videos, audio, total, promptLimit := 15, 9, 3, 3, 12, 4000
-	switch r.Model {
-	case model20:
-		model = "seedance_2.0_vip"
-	case model25:
-		model = "seedance_2.5"
-		duration, images, videos, audio, total, promptLimit = 30, 30, 10, 10, 50, 15000
-	default:
+	profile, known := videoProfiles[r.Model]
+	if !known {
 		return
 	}
+	model = profile.model
 	refs := r.Metadata.Content
 	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
 		return
 	}
-	if r.Seconds < 4 || r.Seconds > duration || !slices.Contains([]string{"480p", "720p", "1080p", "4k"}, r.Size) ||
+	if r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
 		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, r.Metadata.Ratio) ||
-		(r.Metadata.Audio != nil && !*r.Metadata.Audio) || len(refs) > total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > promptLimit {
+		(r.Metadata.Audio != nil && !*r.Metadata.Audio) || len(refs) > profile.total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > profile.prompt {
 		return
 	}
 	if len(refs) == 0 {
 		return model, "t2v", true
 	}
-	var frames, visual int
+	var frames, images, videos, audio int
 	for i, m := range refs {
 		kind, s := m.media()
 		if s == "" {
@@ -89,13 +126,11 @@ func (r *request) spec() (model, mode string, ok bool) {
 		}
 		switch kind {
 		case "image":
-			images--
-			visual++
+			images++
 		case "video":
-			videos--
-			visual++
+			videos++
 		case "audio":
-			audio--
+			audio++
 		}
 		if m.Role == "first_frame" || m.Role == "last_frame" {
 			if i != frames || i > 1 || (i == 0) != (m.Role == "first_frame") {
@@ -107,7 +142,7 @@ func (r *request) spec() (model, mode string, ok bool) {
 	if frames > 0 {
 		return model, "first_last_frame", frames == len(refs)
 	}
-	return model, "m2v", images >= 0 && videos >= 0 && audio >= 0 && (r.Model == model25 || visual > 0)
+	return model, "m2v", images <= profile.images && videos <= profile.videos && audio <= profile.audio && (profile.allowAudioOnly || images+videos > 0)
 }
 
 // Resolve once and dial the checked IP. Never use a system proxy, redirects,
@@ -181,11 +216,16 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		}
 		reader = resp.Body
 	}
-	limit := int64(50 << 20)
-	if kind == "video" && model == model25 {
-		limit = 200 << 20
-	}
-	if kind == "audio" {
+	profile := videoProfiles[model]
+	limit := int64(50 << 20) // first and last frames
+	switch kind {
+	case "video":
+		limit = profile.video
+	case "image":
+		if m.Role == "reference_image" {
+			limit = profile.refImage
+		}
+	case "audio":
 		limit = 15 << 20
 	}
 	header := make([]byte, 512)
@@ -208,6 +248,9 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 	if ext == "" || !strings.HasPrefix(mime, kind+"/") {
 		return "", errors.New("unsupported reference format")
 	}
+	if ext == "webm" && !profile.webm {
+		return "", errReferenceUnsupported
+	}
 	path := fmt.Sprintf("%s/%d.%s", dir, index, ext)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -218,8 +261,11 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		return "", err
 	}
 	n, err := io.Copy(file, io.LimitReader(reader, limit+1-int64(len(header))))
-	if err != nil || n+int64(len(header)) > limit {
-		return "", errors.New("reference exceeds limit or corrupt")
+	if err != nil {
+		return "", err
+	}
+	if n+int64(len(header)) > limit {
+		return "", errors.New("reference exceeds limit")
 	}
 	return path, nil
 }

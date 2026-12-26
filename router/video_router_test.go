@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,10 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -630,6 +633,14 @@ func TestSandAIVideoRelay(t *testing.T) {
 
 func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	setupRelayRouterTestDB(t)
+	// This fixture restores the process Redis flag on cleanup. Keep async
+	// performance samples out of the fixture while retaining billing logs.
+	const metricsKey = "perf_metrics_setting.enabled"
+	metrics := config.GlobalConfig.ExportAllConfigs()[metricsKey]
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{metricsKey: metrics}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{metricsKey: "false"}))
 	require.NoError(t, i18n.Init())
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}, &model.Log{}))
 	service.InitHttpClient()
@@ -640,29 +651,46 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	user := model.User{Username: "personal-seedance", Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}
 	user.SetSetting(dto.UserSetting{BillingPreference: "wallet_only"})
 	require.NoError(t, model.DB.Create(&user).Error)
+	usable, ratios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(usable))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(ratios))
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Official","auto":"Auto","personal":"Personal"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"personal":1}`))
+	// Even a sibling with identical group access cannot use the owner's CLI.
 	for i, key := range []string{"owner", "sibling"} {
-		require.NoError(t, model.DB.Create(&model.Token{Id: 41 + i, UserId: user.Id, Key: key, RemainQuota: user.Quota, ExpiredTime: -1}).Error)
+		token := model.Token{Id: 41 + i, UserId: user.Id, Key: key, RemainQuota: user.Quota, ExpiredTime: -1, Group: "auto"}
+		require.NoError(t, token.SetAutoGroups([]string{"personal", "default"}))
+		require.NoError(t, model.DB.Create(&token).Error)
 	}
 	const privateURL = "http://127.0.0.1:8197"
 	const officialURL = "https://ark.example.com"
 	const seed20 = "doubao-seedance-2-0-260128"
 	const seed25 = "doubao-seedance-2-5-260628"
+	seeds := []string{seed20, seed25, "doubao-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615",
+		"doubao-seedance-2-5-flash-261115", "doubao-seedance-2-6-261215", "doubao-seedance-2-6-flash-261215"}
+	personal := append(slices.Clone(seeds), "happywan")
 	// The built-in personal plugin never inherits a model-level expression.
 	// Its presence must not change which official prices an admin can save.
-	for _, name := range []string{seed20, seed25} {
+	for _, name := range seeds {
 		assert.NoError(t, model.ValidateModelPricing(name, model.PricingValues{"billing_setting.billing_expr": `u("tokens")`}))
 		assert.ErrorContains(t, model.ValidateModelPricing(name, model.PricingValues{"billing_setting.billing_expr": `u("unknown")`}), "not declared")
 	}
+	assert.NoError(t, model.ValidateModelPricing("happywan", model.PricingValues{"billing_setting.billing_expr": `u("resolution") == "720P" ? u("seconds") : 0`}))
 	prevAddress := system_setting.TaskPublicAddress
 	system_setting.TaskPublicAddress = "https://relay.example.com"
 	t.Cleanup(func() { system_setting.TaskPublicAddress = prevAddress })
 	t.Setenv("JIMENG_CLI_URL", privateURL)
 	t.Setenv("JIMENG_CLI_TOKEN_ID", "41")
-	for i, p := range []string{service.JimengCLI, "doubao"} {
-		url := []string{privateURL, officialURL}[i]
-		priority := int64(10 - i)
-		c := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: p, BaseURL: &url, Group: "default", Models: seed20 + "," + seed25, Status: common.ChannelStatusEnabled, Key: p + "-secret", Priority: &priority}
-		c.SetSetting(dto.ChannelSettings{TaskPluginKey: p})
+	for _, channel := range []struct{ plugin, base, models, group string }{
+		{service.JimengCLI, privateURL, strings.Join(personal, ","), "personal"},
+		{"doubao", officialURL, strings.Join(seeds, ","), "default"},
+		{"alibaba", "https://bailian.example.com", "happywan", "default"},
+	} {
+		c := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: channel.plugin, BaseURL: &channel.base, Group: channel.group,
+			Models: channel.models, Status: common.ChannelStatusEnabled, Key: channel.plugin + "-secret"}
+		c.SetSetting(dto.ChannelSettings{TaskPluginKey: channel.plugin})
 		require.NoError(t, c.Insert())
 	}
 	model.InitChannelCache()
@@ -674,9 +702,10 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: string(raw)}))
 	}
 	variants := make(map[string]string)
-	for _, name := range []string{seed20, seed25} {
+	for _, name := range seeds {
 		variants["doubao::"+name] = `tier("official", 0.01)`
 	}
+	variants["alibaba::happywan"] = `tier("bailian", 0.02)`
 	prevHandler, prevAdaptor, limit := service.JimengOfficialHandler, service.GetTaskAdaptorFunc, constant.TaskQueryLimit
 	prevTimeout := constant.TaskTimeoutMinutes
 	constant.TaskTimeoutMinutes = 60
@@ -692,6 +721,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	var staged, claimed, official, polls int
 	var originalBody, officialBody string
 	fallback := false
+	fallbackReason := "insufficient_credits"
 	lostReceipt := true
 	failOfficial := false
 	transport := speakerTransport(func(req *http.Request) (*http.Response, error) {
@@ -714,7 +744,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 				if fallback {
 					state = "fallback"
 				}
-				body = fmt.Sprintf(`{"id":%q,"status":%q,"duration":6,"resolution":"1080p","reason":"insufficient_credits"}`, parts[2], state)
+				body = fmt.Sprintf(`{"id":%q,"status":%q,"duration":6,"resolution":"1080p","reason":%q}`, parts[2], state, fallbackReason)
 			case strings.HasSuffix(path, "/claim"):
 				claimed++
 				body = originalBody
@@ -743,6 +773,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 				body = `{"status":"failed","error":{"code":"ServiceError","message":"technical failure"}}`
 			} else {
 				body = `{"status":"succeeded","duration":6,"resolution":"1080p","content":{"video_url":"https://93.184.216.34/official.mp4"}}`
+			}
+		case "bailian.example.com":
+			assert.Equal(t, "Bearer alibaba-secret", req.Header.Get("Authorization"))
+			if req.Method == "POST" {
+				assert.Equal(t, "/api/v1/services/aigc/video-generation/video-synthesis", path)
+				official++
+				data, err := io.ReadAll(req.Body)
+				assert.NoError(t, err)
+				officialBody = string(data)
+				body = fmt.Sprintf(`{"output":{"task_status":"PENDING","task_id":"wan-%d"}}`, official)
+			} else {
+				body = `{"output":{"task_status":"SUCCEEDED","video_url":"https://93.184.216.34/official.mp4"},"usage":{"SR":720,"output_video_duration":5.5,"input_video_duration":4,"duration":9.5}}`
 			}
 		case "93.184.216.34":
 			assert.Empty(t, req.Header.Get("Authorization"))
@@ -784,7 +826,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	pricing(variants)
 	send("owner", "/v1/videos", text, 400)
 	assert.Zero(t, staged)
-	for _, name := range []string{seed20, seed25} {
+	for _, name := range personal {
 		variants["jimeng-cli::"+name] = `tier("jimeng_free", 0)`
 	}
 	pricing(variants)
@@ -901,6 +943,81 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Contains(t, send("owner", "/v1/videos/"+rejected, "", 200), `"status":"failed"`)
 	require.NoError(t, model.DB.First(&balance, user.Id).Error)
 	assert.Equal(t, beforeFailure, balance.Quota)
+	failOfficial, fallback = false, false
+	// A missing configuration on any one model must not reuse a sibling price.
+	delete(variants, "jimeng-cli::happywan")
+	pricing(variants)
+	send("owner", "/v1/videos", strings.Replace(text, seed20, "happywan", 1), 400)
+	variants["jimeng-cli::happywan"] = `tier("jimeng_free", 0)`
+	pricing(variants)
+	// All new models support the same Cube request, with zero billing.
+	for _, name := range personal[2:] {
+		body := strings.Replace(strings.Replace(text, seed20, name, 1), "1080p", "720p", 1)
+		id := submit("owner", body)
+		assert.JSONEq(t, body, originalBody)
+		service.RunTaskPollingOnce(t.Context(), nil)
+		got, found, err := model.GetByTaskId(user.Id, id)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, service.JimengCLI, string(got.Platform))
+		assert.Zero(t, got.Quota)
+		assert.True(t, got.PrivateData.TokenBound)
+		assert.Equal(t, "personal-video", send("owner", "/v1/videos/"+id+"/content", "", 200))
+		send("sibling", "/v1/videos/"+id+"/content", "", 404)
+	}
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	assert.Equal(t, beforeFailure, balance.Quota)
+	assert.Equal(t, 6, official)
+	fallback = true
+	fallbackReason = "reference_unsupported"
+	// A paid HappyWan retry must reach Bailian once, preserve the original
+	// task ID, and report output seconds only, even for a video reference.
+	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720p","metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
+	parent = submit("owner", wan)
+	startClaims := claimed
+	for range 4 {
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
+	assert.Equal(t, 7, official)
+	assert.Equal(t, startClaims+1, claimed)
+	assert.JSONEq(t, `{"model":"happywan","input":{"prompt":"water","media":[{"type":"reference_video","url":"https://cdn.example.org/clip"}]},"parameters":{"duration":6,"resolution":"720P","ratio":"9:16"}}`, officialBody)
+	video = "/v1/videos/" + parent
+	completed = send("owner", video, "", 200)
+	assert.Contains(t, completed, `"id":"`+parent+`"`)
+	assert.Contains(t, completed, `"seconds":"5.5"`)
+	assert.Contains(t, completed, `"size":"720p"`)
+	assert.NotContains(t, completed, "official.mp4")
+	assert.Equal(t, "official-video", send("owner", video+"/content", "", 200))
+	send("sibling", video+"/content", "", 404)
+	task, found, err = model.GetByTaskId(user.Id, parent)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Zero(t, task.Quota)
+	child, found, err = service.JimengOfficialTask(task)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "alibaba", string(child.Platform))
+	assert.Equal(t, common.QuotaRound(0.02*common.QuotaPerUnit), child.Quota)
+	require.NoError(t, model.DB.First(&balance, user.Id).Error)
+	assert.Equal(t, beforeFailure-child.Quota, balance.Quota)
+	task.Properties.OriginModelName = seed25
+	_, _, err = service.JimengOfficialTask(task)
+	assert.ErrorContains(t, err, "invalid official task binding")
+	// Valid vendor-only options and short clips must go directly to Bailian.
+	beforeStaged := staged
+	for _, request := range []string{
+		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9"}}`,
+		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","generate_audio":false}}`,
+		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/frame.png"}}]}}`,
+		`{"model":"happywan","prompt":"water","metadata":{"reference_task_type":"edit","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
+	} {
+		id := submit("owner", request)
+		assert.Contains(t, officialBody, `"model":"happywan"`)
+		send("sibling", "/v1/videos/"+id, "", 400)
+	}
+	assert.Equal(t, beforeStaged, staged)
+	assert.Contains(t, officialBody, `"reference_task_type":"edit"`)
+	beforeExpiry := official
 	expired := submit("owner", text)
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 41).Update("expired_time", time.Now().Unix()-5).Error)
 	service.RunTaskPollingOnce(t.Context(), nil)
@@ -908,5 +1025,5 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), failed.Status)
-	assert.Equal(t, 6, official)
+	assert.Equal(t, beforeExpiry, official)
 }

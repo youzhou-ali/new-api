@@ -365,7 +365,7 @@ func (s *server) start(j *job, remaining int64) {
 	}
 	if reason != "" {
 		switch reason {
-		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported", "technical_failure":
+		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported", "reference_unsupported", "technical_failure":
 			j.finish("fallback", reason)
 		default:
 			j.finish("failed", reason)

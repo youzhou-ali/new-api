@@ -141,9 +141,13 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	for i, b := range nodeID {
 		nodeID[i] = "0123456789abcdefghjkmnpqrstvwxyz"[b&31]
 	}
+	resolution := r.Size
+	if r.Model == happyWan {
+		resolution = strings.ToUpper(resolution)
+	}
 	args := []string{"node", "create", "video", "--mode", mode, "--project-id", s.project, "--title", "Cube · " + id,
 		"--node-id", "node_" + string(nodeID), "--update-id", newUUID(),
-		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", r.Size,
+		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", resolution,
 		"--prompt=" + strings.ReplaceAll(r.Prompt, "{{", `\{{`)}
 	if ratio != "" {
 		args = append(args, "--ratio", ratio)
@@ -152,6 +156,9 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	for i, m := range r.Metadata.Content {
 		kind, _ := m.media()
 		path, err := sourceFile(s.ctx, m, dir, i, r.Model)
+		if errors.Is(err, errReferenceUnsupported) {
+			return receipt{}, "reference_unsupported"
+		}
 		if err != nil {
 			return receipt{}, "invalid_media"
 		}
@@ -181,7 +188,7 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		return receipt{}, preflightFailure(c, "draft_failed")
 	}
 	g := draft.Node.Generation
-	if g.Model != model || g.Mode != mode || (ratio != "" && g.Ratio != ratio) || g.DurationSeconds != r.Seconds || g.Resolution != r.Size || g.OutputCount != 1 || len(g.References) != len(ids) {
+	if g.Model != model || g.Mode != mode || (ratio != "" && g.Ratio != ratio) || g.DurationSeconds != r.Seconds || !strings.EqualFold(g.Resolution, r.Size) || g.OutputCount != 1 || len(g.References) != len(ids) {
 		return receipt{}, "draft_mismatch"
 	}
 	for i, ref := range g.References {
@@ -303,7 +310,7 @@ func (s *server) poll(j *job) {
 		return
 	}
 	j.recordCharge(res.ResourceID, info)
-	if info.Video.Resolution != "" && info.Video.Resolution != j.Size ||
+	if info.Video.Resolution != "" && !strings.EqualFold(info.Video.Resolution, j.Size) ||
 		info.Video.DurationSeconds > 0 && math.Abs(info.Video.DurationSeconds-float64(j.Seconds)) > 0.5 {
 		j.finish("failed", "unexpected_video_specification")
 		return

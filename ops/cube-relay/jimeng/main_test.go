@@ -171,7 +171,66 @@ func TestModelAndMediaBoundaries(t *testing.T) {
 	}
 }
 
-func TestQuickTimeReference(t *testing.T) {
+func TestVideoProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		id, model, size, excluded string
+		seconds, images           int
+		audioOnly                 bool
+	}{
+		{model20, "seedance_2.0_vip", "4k", "2k", 15, 9, false},
+		{"doubao-seedance-2-0-fast-260128", "seedance_2.0_fast_vip", "480p", "1080p", 15, 9, false},
+		{"doubao-seedance-2-0-mini-260615", "seedance_2.0_mini", "720p", "1080p", 15, 9, false},
+		{model25, "seedance_2.5", "1080p", "4k", 30, 30, true},
+		{"doubao-seedance-2-5-flash-261115", "seedance_2.5_flash", "480p", "1080p", 30, 10, true},
+		{"doubao-seedance-2-6-261215", "seedance_2.6", "4k", "480p", 30, 30, true},
+		{"doubao-seedance-2-6-flash-261215", "seedance_2.6_flash", "1080p", "480p", 30, 10, true},
+		{happyWan, "dreamina_happywan", "1080p", "4k", 45, 50, false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			r := request{Model: tc.id, Size: tc.size, Seconds: tc.seconds, Prompt: "water"}
+			r.Metadata.Ratio = "3:4"
+			model, mode, ok := r.spec()
+			require.True(t, ok)
+			assert.Equal(t, tc.model, model)
+			assert.Equal(t, "t2v", mode)
+			r.Size = tc.excluded
+			_, _, ok = r.spec()
+			assert.False(t, ok)
+			r.Size = tc.size
+			for _, seconds := range []int{3, tc.seconds + 1} {
+				r.Seconds = seconds
+				_, _, ok = r.spec()
+				assert.False(t, ok)
+			}
+			r.Seconds = 4
+			media := &source{URL: "https://cdn.example.org/test"}
+			r.Metadata.Content = []material{{Type: "audio_url", Role: "reference_audio", Audio: media}}
+			_, _, ok = r.spec()
+			assert.Equal(t, tc.audioOnly, ok)
+			r.Metadata.Content = nil
+			image := material{Type: "image_url", Role: "reference_image", Image: media}
+			for range tc.images {
+				r.Metadata.Content = append(r.Metadata.Content, image)
+			}
+			_, mode, ok = r.spec()
+			assert.True(t, ok)
+			assert.Equal(t, "m2v", mode)
+			r.Metadata.Content = append(r.Metadata.Content, image)
+			_, _, ok = r.spec()
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestReferenceVideoFormats(t *testing.T) {
+	webm := append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 1024)...)
+	clip := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(webm)}}
+	// Only a recognized format outside the model catalogue allows replay.
+	// A bogus header must never trigger a charge.
+	_, err := sourceFile(t.Context(), clip, t.TempDir(), 0, "doubao-seedance-2-6-261215")
+	require.ErrorIs(t, err, errReferenceUnsupported)
+	_, err = sourceFile(t.Context(), clip, t.TempDir(), 0, model25)
+	require.NoError(t, err)
 	// QuickTime brand from a MOV produced by ffmpeg. The HTTPS and inline
 	// paths share the same byte check and cannot rely on a filename or MIME.
 	header := "\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "
@@ -181,6 +240,7 @@ func TestQuickTimeReference(t *testing.T) {
 		path, err := sourceFile(t.Context(), ref, t.TempDir(), 0, model25)
 		if brand != header {
 			assert.Error(t, err)
+			assert.NotErrorIs(t, err, errReferenceUnsupported)
 			continue
 		}
 		require.NoError(t, err)

@@ -360,7 +360,7 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 		filter := dto.ChannelFilter{Kind: dto.FilterTaskPluginEndpoint}
 		if service.JimengReplayID(c.Request.Context()) != "" {
 			filter.Kind = dto.FilterTaskPluginIdentity
-			filter.TaskPluginKey = "doubao"
+			filter.TaskPluginKey = service.JimengOfficialPlugin(request.Model)
 		}
 		for _, candidate := range endpoint.Candidates {
 			filter.TaskPluginKeys = append(filter.TaskPluginKeys, candidate.Plugin.Meta.Key)
@@ -413,7 +413,7 @@ func lookupTaskPluginEndpoint(c *gin.Context, generation *pluginruntime.RoutingG
 		replay := service.JimengReplayID(c.Request.Context()) != ""
 		candidates = slices.DeleteFunc(slices.Clone(candidates), func(candidate pluginruntime.ProtocolBinding) bool {
 			if replay {
-				return candidate.Plugin.Meta.Key != "doubao"
+				return candidate.Plugin.Meta.Key != service.JimengOfficialPlugin(modelName)
 			}
 			return candidate.Plugin.Meta.Key == service.JimengCLI && (mappedModel != "" || !service.JimengReady(c))
 		})
