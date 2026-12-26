@@ -1,0 +1,70 @@
+package plugins_test
+
+import (
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	builtinplugins "github.com/QuantumNous/new-api/plugins"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestJimengCLIVideoOptions(t *testing.T) {
+	source, err := builtinplugins.Source("jimeng-cli")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "jimeng-cli"})
+	require.NoError(t, err)
+	const seed20 = "doubao-seedance-2-0-260128"
+	const flash = "doubao-seedance-2-6-flash-261215"
+	for _, tc := range []struct {
+		name, model, options, want string
+	}{
+		{"portrait", flash, `{"size":"1080X1920","seed":-1,"draft":false,"return_last_frame":false}`,
+			`{"size":"1080p","metadata":{"ratio":"9:16"}}`},
+		{"low resolution", seed20, `{"size":"864x496","resolution":"480p"}`,
+			`{"size":"480p","metadata":{"ratio":"16:9"}}`},
+		{"square 4k", seed20, `{"size":"2880x2880","ratio":"1:1"}`,
+			`{"size":"4k","metadata":{"ratio":"1:1"}}`},
+		{"nested defaults", "happywan", `{"size":"1280*720","metadata":{"parameters":{"reference_task_type":"auto","audio":false,"return_last_frame":true,"watermark":false}}}`,
+			`{"size":"720p","metadata":{"ratio":"16:9","generate_audio":false,"return_last_frame":true,"watermark":false}}`},
+		{"fixed seed", seed20, `{"ratio":"16:9","seed":0}`, ""},
+		{"nested fixed seed", flash, `{"ratio":"16:9","metadata":{"seed":53}}`, ""},
+		{"sample", seed20, `{"ratio":"16:9","draft":true}`, ""},
+		{"visible watermark", flash, `{"ratio":"16:9","watermark":true}`, ""},
+		{"untyped flag", flash, `{"ratio":"16:9","return_last_frame":"false"}`, ""},
+		{"audio conflict", "happywan", `{"ratio":"16:9","audio":true,"metadata":{"generate_audio":false}}`, ""},
+		{"ambiguous size", seed20, `{"size":"1280x720","ratio":"9:16"}`, ""},
+		{"nonstandard size", seed20, `{"size":"1234x768","ratio":"16:9"}`, ""},
+		{"unavailable 4k", flash, `{"size":"3840x2160"}`, ""},
+		{"unspecified framing", flash, `{"size":"720p"}`, ""},
+		{"adaptive", flash, `{"size":"1280x720","ratio":"adaptive"}`, ""},
+		{"smart duration", flash, `{"seconds":-1,"size":"1280x720"}`, ""},
+		{"edit", "happywan", `{"ratio":"16:9","parameters":{"reference_task_type":"edit"}}`, ""},
+		{"nondefault vendor option", "happywan", `{"ratio":"16:9","parameters":{"output_format":"mov"}}`, ""},
+		{"duplicate", "happywan", `{"ratio":"16:9","watermark":false,"parameters":{"watermark":true}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{"model": tc.model, "prompt": "water", "seconds": 5}
+			require.NoError(t, common.UnmarshalJsonStr(tc.options, &body))
+			var intent struct {
+				Body map[string]any `json:"requestBody"`
+			}
+			err := plugin.Engine.CallPathInto(t.Context(), &intent, "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": tc.model, "body": map[string]any{"kind": "json", "value": body},
+			})
+			if tc.want == "" {
+				require.ErrorContains(t, err, "requires the official video channel")
+				return
+			}
+			require.NoError(t, err)
+			for _, key := range []string{"model", "seconds", "prompt"} {
+				assert.EqualValues(t, body[key], intent.Body[key])
+				delete(intent.Body, key)
+			}
+			encoded, err := common.Marshal(intent.Body)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(encoded))
+		})
+	}
+}

@@ -95,9 +95,11 @@ type request struct {
 	Seconds  int    `json:"seconds"`
 	Size     string `json:"size"`
 	Metadata struct {
-		Ratio   string     `json:"ratio"`
-		Audio   *bool      `json:"generate_audio,omitempty"`
-		Content []material `json:"content,omitempty"`
+		Ratio     string     `json:"ratio"`
+		Audio     *bool      `json:"generate_audio,omitempty"`
+		Watermark bool       `json:"watermark,omitempty"`
+		LastFrame bool       `json:"return_last_frame,omitempty"`
+		Content   []material `json:"content,omitempty"`
 	} `json:"metadata"`
 }
 
@@ -111,7 +113,7 @@ func (r *request) spec() (model, mode string, ok bool) {
 	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
 		return
 	}
-	if r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
+	if r.Metadata.Watermark || r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
 		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, r.Metadata.Ratio) ||
 		len(refs) > profile.total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > profile.prompt {
 		return

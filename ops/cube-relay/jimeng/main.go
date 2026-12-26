@@ -41,11 +41,12 @@ type server struct {
 }
 
 type result struct {
-	ID      string `json:"id"`
-	Status  string `json:"status"`
-	Reason  string `json:"reason,omitempty"`
-	Seconds int    `json:"duration"`
-	Size    string `json:"resolution"`
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	Reason        string `json:"reason,omitempty"`
+	Seconds       int    `json:"duration"`
+	Size          string `json:"resolution"`
+	LastFrameMIME string `json:"last_frame_mime,omitempty"`
 }
 type job struct {
 	result
@@ -170,6 +171,12 @@ func (s *server) enqueue(id string, b []byte, r request) (job, error) {
 	}
 	j := job{result: result{ID: id, Status: "staged", Seconds: r.Seconds, Size: r.Size}, Digest: digest, Created: time.Now().Unix()}
 	j.Mute = r.Metadata.Audio != nil && !*r.Metadata.Audio
+	if r.Metadata.LastFrame {
+		j.LastFrameMIME = "image/png"
+		if r.Model == happyWan {
+			j.LastFrameMIME = "image/jpeg"
+		}
+	}
 	if err = atomicWrite(s.path(id, ".sealed"), s.seal.Seal(nil, nil, b, []byte(id))); err != nil {
 		return job{}, err
 	}
@@ -273,10 +280,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, j.result)
 		return
 	}
-	if len(p) == 2 && p[1] == "content" && j.Status == "succeeded" && (r.Method == "GET" || r.Method == "HEAD") {
-		w.Header().Set("Content-Type", "video/mp4")
-		http.ServeFile(w, r, s.path(id, ".mp4"))
-		return
+	if len(p) == 2 && j.Status == "succeeded" && (r.Method == "GET" || r.Method == "HEAD") {
+		switch {
+		case p[1] == "content":
+			w.Header().Set("Content-Type", "video/mp4")
+			http.ServeFile(w, r, s.path(id, ".mp4"))
+			return
+		case p[1] == "last_frame" && j.LastFrameMIME != "":
+			w.Header().Set("Content-Type", j.LastFrameMIME)
+			http.ServeFile(w, r, s.path(id, ".frame"))
+			return
+		}
 	}
 	if len(p) == 2 && p[1] == "claim" && j.Status == "fallback" && r.Method == "POST" {
 		s.claim(w, id)
@@ -415,6 +429,9 @@ func (s *server) step() error {
 		}
 		if j.Ended > 0 && time.Since(time.Unix(j.Ended, 0)) > 24*time.Hour {
 			os.Remove(s.path(j.ID, ".mp4"))
+			if j.LastFrameMIME != "" {
+				os.Remove(s.path(j.ID, ".frame"))
+			}
 			os.Remove(s.path(j.ID, ".partial.mp4"))
 			os.Remove(s.path(j.ID, ".muted.mp4"))
 			os.Remove(s.path(j.ID, ".sealed"))

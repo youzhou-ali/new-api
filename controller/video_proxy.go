@@ -223,8 +223,9 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
+	jobURL := channel.GetBaseURL() + "/jobs/" + task.TaskID
 	private := task.Platform == service.JimengCLI && channel.GetBaseURL() != "" && channel.GetBaseURL() == service.JimengURL() &&
-		proxy == "" && (method == http.MethodGet || method == http.MethodHead) && rawURL == channel.GetBaseURL()+"/jobs/"+task.TaskID+"/content"
+		proxy == "" && (method == http.MethodGet || method == http.MethodHead) && (rawURL == jobURL+"/content" || rawURL == jobURL+"/last_frame")
 	if task.Platform == service.JimengCLI && !private {
 		return &taskMediaProxyError{status: http.StatusBadGateway, code: "artifact_request_rejected", message: "Unexpected personal video destination", err: errTaskMediaRequestRejected}
 	}

@@ -745,6 +745,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 					state = "fallback"
 				}
 				body = fmt.Sprintf(`{"id":%q,"status":%q,"duration":6,"resolution":"1080p","reason":%q}`, parts[2], state, fallbackReason)
+				if !fallback && strings.Contains(originalBody, `"return_last_frame":true`) {
+					frameType := "image/png"
+					if strings.Contains(originalBody, "happywan") {
+						frameType = "image/jpeg"
+					}
+					body = strings.TrimSuffix(body, "}") + `,"last_frame_mime":"` + frameType + `"}`
+				}
+			case strings.HasSuffix(path, "/last_frame"):
+				mime, body = "image/png", "personal-frame"
+				if strings.Contains(originalBody, "happywan") {
+					mime = "image/jpeg"
+				}
 			case strings.HasSuffix(path, "/claim"):
 				claimed++
 				body = originalBody
@@ -773,6 +785,9 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 				body = `{"status":"failed","error":{"code":"ServiceError","message":"technical failure"}}`
 			} else {
 				body = `{"status":"succeeded","duration":6,"resolution":"1080p","content":{"video_url":"https://93.184.216.34/official.mp4"}}`
+				if strings.Contains(officialBody, `"return_last_frame":true`) {
+					body = strings.TrimSuffix(body, "}}") + `,"last_frame_url":"https://93.184.216.34/end.png"}}`
+				}
 			}
 		case "bailian.example.com":
 			assert.Equal(t, "Bearer alibaba-secret", req.Header.Get("Authorization"))
@@ -785,10 +800,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 				body = fmt.Sprintf(`{"output":{"task_status":"PENDING","task_id":"wan-%d"}}`, official)
 			} else {
 				body = `{"output":{"task_status":"SUCCEEDED","video_url":"https://93.184.216.34/official.mp4"},"usage":{"SR":720,"output_video_duration":5.5,"input_video_duration":4,"duration":9.5}}`
+				if strings.Contains(officialBody, `"return_last_frame":true`) {
+					body = strings.Replace(body, `"video_url":`, `"last_frame_url":"https://93.184.216.34/end.jpg","video_url":`, 1)
+				}
 			}
 		case "93.184.216.34":
 			assert.Empty(t, req.Header.Get("Authorization"))
 			mime, body = "video/mp4", "official-video"
+			if path == "/end.png" {
+				mime, body = "image/png", "official-frame"
+			} else if path == "/end.jpg" {
+				mime, body = "image/jpeg", "official-frame"
+			}
 		default:
 			return nil, fmt.Errorf("unexpected URL %s", req.URL)
 		}
@@ -831,6 +854,25 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		variants["jimeng-cli::"+name] = `tier("jimeng_free", 0)`
 	}
 	pricing(variants)
+	checkFrame := func(id string, wan bool, source string) {
+		t.Helper()
+		path := "/v1/tasks/" + id + "/artifacts"
+		frame := path + "/last_frame/content"
+		output := send("owner", "/v1/videos/"+id, "", 200)
+		listing := send("owner", path, "", 200)
+		require.Contains(t, listing, frame)
+		assert.NotContains(t, listing, "?access=")
+		assert.NotContains(t, output+listing, "93.184.216.34")
+		if wan {
+			assert.Contains(t, listing, "image/jpeg")
+			assert.Contains(t, output, frame)
+		} else {
+			assert.Contains(t, listing, "image/png")
+			assert.NotContains(t, output, "last_frame_url")
+		}
+		assert.Equal(t, source+"-frame", send("owner", frame, "", 200))
+		send("sibling", frame, "", 404)
+	}
 	id := submit("owner", text)
 	assert.JSONEq(t, text, originalBody)
 	service.RunTaskPollingOnce(t.Context(), nil)
@@ -845,7 +887,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Equal(t, user.Quota, balance.Quota)
 	assert.Zero(t, official)
 	fallback = true
-	parent := submit("owner", strings.Replace(silent, seed20, seed25, 1))
+	send("owner", "/v1/tasks/"+id+"/artifacts/last_frame/content", "", 404)
+	parent := submit("owner", strings.Replace(strings.Replace(silent, seed20, seed25, 1), `"metadata":`, `"seed":-1,"draft":false,"return_last_frame":true,"watermark":false,"metadata":`, 1))
 	stagedParent, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -871,7 +914,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.NotContains(t, completed, "official.mp4")
 	assert.Equal(t, "official-video", send("owner", "/v1/videos/"+parent+"/content", "", 200))
 	send("sibling", "/v1/videos/"+parent+"/content", "", 404)
-	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16","generate_audio":false}`, officialBody)
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16","generate_audio":false,"watermark":false,"return_last_frame":true}`, officialBody)
+	checkFrame(parent, false, "official")
 	task, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -967,8 +1011,20 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		assert.Equal(t, "personal-video", send("owner", "/v1/videos/"+id+"/content", "", 200))
 		send("sibling", "/v1/videos/"+id+"/content", "", 404)
 	}
+	for _, name := range personal {
+		extra := `"seed":-1,"draft":false`
+		if name == "happywan" {
+			extra = `"reference_task_type":"auto"`
+		}
+		ref := fmt.Sprintf(`{"model":%q,"prompt":"water","seconds":6,"size":"1280x720","metadata":{%s,"audio":false,"watermark":false,"return_last_frame":true}}`, name, extra)
+		id := submit("owner", ref)
+		require.JSONEq(t, fmt.Sprintf(`{"model":%q,"prompt":"water","seconds":6,"size":"720p","metadata":{"ratio":"16:9","generate_audio":false,"watermark":false,"return_last_frame":true}}`, name), originalBody)
+		service.RunTaskPollingOnce(t.Context(), nil)
+		checkFrame(id, name == "happywan", "personal")
+	}
 	for _, fields := range []map[string]string{
 		{"ratio": "9:16", "generate_audio": "false"},
+		{"ratio": "9:16", "seed": "-1", "draft": "false", "audio": "false", "return_last_frame": "false"},
 		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
 	} {
 		var form bytes.Buffer
@@ -994,7 +1050,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	fallbackReason = "reference_unsupported"
 	// A paid HappyWan retry must reach Bailian once, preserve the original
 	// task ID, and report output seconds only, even for a video reference.
-	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720p","generate_audio":false,"metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
+	const wan = `{"model":"happywan","prompt":"water","seconds":6,"size":"720*1280","audio":false,"reference_task_type":"auto","watermark":false,"return_last_frame":true,"metadata":{"ratio":"9:16","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip"}}]}}`
 	parent = submit("owner", wan)
 	startClaims := claimed
 	service.RunTaskPollingOnce(t.Context(), nil)
@@ -1012,7 +1068,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	}
 	assert.Equal(t, 7, official)
 	assert.Equal(t, startClaims+1, claimed)
-	assert.JSONEq(t, `{"model":"happywan","input":{"prompt":"water","media":[{"type":"reference_video","url":"https://cdn.example.org/clip"}]},"parameters":{"duration":6,"resolution":"720P","ratio":"9:16","audio":false}}`, officialBody)
+	assert.JSONEq(t, `{"model":"happywan","input":{"prompt":"water","media":[{"type":"reference_video","url":"https://cdn.example.org/clip"}]},"parameters":{"duration":6,"resolution":"720P","ratio":"9:16","audio":false,"watermark":false,"return_last_frame":true}}`, officialBody)
+	checkFrame(parent, true, "official")
 	video = "/v1/videos/" + parent
 	completed = send("owner", video, "", 200)
 	assert.Contains(t, completed, `"id":"`+parent+`"`)
