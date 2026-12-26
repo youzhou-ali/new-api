@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -174,8 +175,11 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 	if officialOnly {
 		return receipt{}, "reference_unsupported"
 	}
-	if j.Mute {
+	if j.Mute || j.LastFrameMIME != "" {
 		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			if !j.Mute {
+				return receipt{}, "last_frame_failed"
+			}
 			return receipt{}, "audio_removal_failed"
 		}
 	}
@@ -360,7 +364,31 @@ func (s *server) poll(j *job) {
 			return
 		}
 	}
+	if j.LastFrameMIME != "" && !extractLastFrame(s.ctx, dest, s.path(j.ID, ".frame"), j.LastFrameMIME) {
+		// Do not expose incomplete results or authorize another generation.
+		os.Remove(dest)
+		j.finish("failed", "last_frame_failed")
+		return
+	}
 	j.finish("succeeded", "")
+}
+
+func extractLastFrame(parent context.Context, src, dest, mime string) bool {
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	defer cancel()
+	codec := "png"
+	if mime == "image/jpeg" {
+		codec = "mjpeg"
+	}
+	// Limit the reverse filter to the final quarter second to bound memory
+	// on 4K clips. Decode in presentation order without assuming a fixed FPS.
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+		"-protocol_whitelist", "file", "-filter_threads", "1", "-threads", "1", "-sseof", "-0.25", "-f", "mov", "-i", src,
+		"-map", "0:V:0", "-vf", "reverse", "-frames:v", "1", "-threads", "1",
+		"-c:v", codec, "-q:v", "2", "-f", "image2pipe", "-")
+	cmd.Env = []string{}
+	frame, err := cmd.Output()
+	return err == nil && http.DetectContentType(frame) == mime && atomicWrite(dest, frame) == nil
 }
 
 // The CLI cannot disable audio during generation. Copy only the video packets.

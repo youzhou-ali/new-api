@@ -759,16 +759,24 @@ func TestVideoAudioAfterRestart(t *testing.T) {
 	hashes := streams(original)
 	require.Len(t, hashes, 2)
 	for _, tc := range []struct {
-		name, audio string
-		fail        bool
+		name, audio, frame, failure string
 	}{
-		{"silent", "false", false}, {"with sound", "true", false}, {"default", "", false}, {"remux failure", "false", true},
+		{"silent", "false", "", ""}, {"with sound", "true", "", ""}, {"default", "", "", ""},
+		{"remux failure", "false", "", "audio_removal_failed"},
+		{"muted Seedance frame", "false", "png", ""}, {"HappyWan frame", "", "jpeg", ""},
+		{"frame failure", "", "png", "last_frame_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := bridgeForTest(t)
 			body := testPayload
 			if tc.audio != "" {
 				body = strings.Replace(body, `"ratio":`, `"generate_audio":`+tc.audio+`,"ratio":`, 1)
+			}
+			if tc.frame != "" {
+				body = strings.Replace(body, `"ratio":`, `"return_last_frame":true,"watermark":false,"ratio":`, 1)
+				if tc.frame == "jpeg" {
+					body = strings.Replace(body, model20, happyWan, 1)
+				}
 			}
 			require.Equal(t, 202, bridgeRequest(s, "", body, s.key).Code)
 			j, err := s.read(testID)
@@ -788,7 +796,7 @@ case "$1 $2" in
  *) exit 1;;
 esac
 `), 0700))
-			if tc.fail {
+			if tc.failure != "" {
 				require.NoError(t, os.WriteFile(s.dir+"/ffmpeg", []byte("#!/bin/sh\nexit 1\n"), 0700))
 				t.Setenv("PATH", s.dir+":"+os.Getenv("PATH"))
 			}
@@ -800,10 +808,19 @@ esac
 			assert.Equal(t, 409, bridgeRequest(restarted, "/claim", "", s.key).Code)
 			assert.NoFileExists(t, s.path(testID, ".partial.mp4"))
 			assert.NoFileExists(t, s.path(testID, ".muted.mp4"))
-			if tc.fail {
+			getFrame := func(method, key string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, "/jobs/"+testID+"/last_frame", nil)
+				req.Header.Set("Authorization", "Bearer "+key)
+				w := httptest.NewRecorder()
+				restarted.ServeHTTP(w, req)
+				return w
+			}
+			if tc.failure != "" {
 				assert.Equal(t, "failed", j.Status)
-				assert.Equal(t, "audio_removal_failed", j.Reason)
+				assert.Equal(t, tc.failure, j.Reason)
 				assert.NoFileExists(t, s.path(testID, ".mp4"))
+				assert.NoFileExists(t, s.path(testID, ".frame"))
+				assert.Equal(t, 409, getFrame("GET", s.key).Code)
 				return
 			}
 			require.Equal(t, "succeeded", j.Status, j.Reason)
@@ -815,6 +832,29 @@ esac
 				require.NoError(t, err)
 				assert.Equal(t, raw, b)
 			}
+			if tc.frame == "" {
+				assert.Equal(t, 409, getFrame("GET", s.key).Code)
+				return
+			}
+			assert.Equal(t, 401, getFrame("GET", "bad").Code)
+			assert.Equal(t, 200, getFrame("HEAD", s.key).Code)
+			frame := getFrame("GET", s.key)
+			require.Equal(t, 200, frame.Code)
+			assert.Equal(t, "image/"+tc.frame, frame.Header().Get("Content-Type"))
+			assert.Equal(t, frame.Body.Bytes(), getFrame("GET", s.key).Body.Bytes())
+			// Decode from the beginning to independently locate the final presentation frame.
+			codec := "png"
+			if tc.frame == "jpeg" {
+				codec = "mjpeg"
+			}
+			last, err := exec.Command(ffmpeg, "-v", "error", "-i", original, "-vf", "select=eq(n\\,24)",
+				"-frames:v", "1", "-c:v", codec, "-threads", "1", "-q:v", "2", "-f", "image2pipe", "-").Output()
+			require.NoError(t, err)
+			assert.Equal(t, last, frame.Body.Bytes())
+			j.Ended = time.Now().Add(-25 * time.Hour).Unix()
+			require.NoError(t, restarted.save(j))
+			require.NoError(t, restarted.step())
+			assert.NoFileExists(t, s.path(testID, ".frame"))
 		})
 	}
 }

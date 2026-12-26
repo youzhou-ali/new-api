@@ -247,7 +247,11 @@ func jimengFallback(ctx context.Context, task *model.Task, baseURL, key string, 
 			return nil
 		}
 	}
-	projectOfficialStatus(child, result)
+	// Only followJimengOfficial can project the artifacts the provider
+	// actually returned. Even an immediately completed child goes through it.
+	if child.Status != model.TaskStatusSuccess {
+		projectOfficialStatus(child, result)
+	}
 	return nil
 }
 
@@ -265,11 +269,13 @@ func projectOfficialStatus(child *model.Task, result *relaycommon.TaskInfo) {
 // Never copy its upstream URL, credentials or usage into the free parent.
 func followJimengOfficial(ctx context.Context, parent, child *model.Task) {
 	var projection struct {
-		Status     string  `json:"status"`
-		Duration   float64 `json:"duration,omitempty"`
-		Resolution string  `json:"resolution,omitempty"`
+		Status        string  `json:"status"`
+		Duration      float64 `json:"duration,omitempty"`
+		Resolution    string  `json:"resolution,omitempty"`
+		LastFrameMIME string  `json:"last_frame_mime,omitempty"`
 	}
 	_ = common.Unmarshal(parent.Data, &projection)
+	var frameMIME string
 	if child.Status == model.TaskStatusSuccess {
 		if child.Platform == "alibaba" {
 			// HappyWan's total duration includes the reference video. Only
@@ -286,11 +292,19 @@ func followJimengOfficial(ctx context.Context, parent, child *model.Task) {
 			if size == "480" || size == "720" || size == "1080" {
 				projection.Resolution = size + "p"
 			}
+			frame := strings.TrimSpace(gjson.GetBytes(child.Data, "output.last_frame_url").String())
+			if strings.HasPrefix(frame, "https://") || strings.HasPrefix(frame, "http://") {
+				frameMIME = "image/jpeg"
+			}
 		} else {
 			_ = common.Unmarshal(child.Data, &projection)
+			if strings.TrimSpace(gjson.GetBytes(child.Data, "content.last_frame_url").String()) != "" {
+				frameMIME = "image/png"
+			}
 		}
 	}
 	projection.Status = "fallback"
+	projection.LastFrameMIME = frameMIME
 	data, err := common.Marshal(projection)
 	if err != nil {
 		return
