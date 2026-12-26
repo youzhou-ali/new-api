@@ -14,19 +14,29 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 ## 即梦个人渠道
 
-[接入与验收](seedance-jimeng-cli-plan.md)覆盖 Cube 当前的 Seedance 2.0 和 2.5。默认不启用。服务只与 relay 共享专用网络，CLI 需要出网，不发布宿主端口。即梦成功时 Cube 记录 0 积分，账号仍会消耗即梦积分。切到官方时按官方渠道现价结算。
+[接入与验收](seedance-jimeng-cli-plan.md)列出 7 个 Seedance 版本及 HappyWan 的能力范围。默认不启用，只加入已合并并通过验收的模型。服务只与 relay 共享专用网络，CLI 需要出网，不发布宿主端口。即梦成功时 Cube 记录 0 积分，账号仍会消耗即梦积分。切到官方时按官方渠道现价结算。
 
-1. 保留原有 `doubao` 渠道和模型价格。为本人分配独立中转 Token，在受保护的 `.env` 中配置 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）和 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。不要用共用的空间 Key。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
+1. 保留原有 `doubao`（Seedance）、`alibaba`（HappyWan）渠道和模型价格。为本人分配独立中转 Token，在受保护的 `.env` 中配置 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）和 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。不要用共用的空间 Key。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
 2. 将 [jimeng](jimeng/) 目录放到 Compose 文件旁。用 `docker compose --profile jimeng build jimeng-cli` 在 Linux amd64 构建。容器的 `/data` 由持久卷保存。首次授权在本人终端执行 `docker compose --profile jimeng run --rm --no-deps --entrypoint dreamina-canvas jimeng-cli auth login --no-browser`，按官方登录提示完成浏览器授权，再在同一卷执行 `auth wait`、`auth status` 和 `auth account`。设备码只在本人终端短时使用。不要复制其他机器的 OAuth 文件，不要把登录输出放入工单、仓库或日志。
 3. 在 `.env` 设置 `JIMENG_OWNER` 为个人 userId、`JIMENG_PROJECT` 为专用画布 ID。执行 `docker compose --profile jimeng up -d --no-deps jimeng-cli`。用同一卷重启验证登录态，确认 `/ready` 为 204 后再更新 relay。单卷仅允许一个工作进程，默认两条在途，下载缓存保留 24 小时，不删除账号作品。
-4. 新建独立分组和类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。两个模型分别用 `jimeng-cli::doubao-seedance-2-0-260128` 和 `jimeng-cli::doubao-seedance-2-5-260628` 设置插件专属表达式 `tier("jimeng_free", 0)`。只在本人 Token 的 auto 分组列表中将该组排在原官方组之前，不改全局 auto 顺序。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
-5. 先用该 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细，再验证同用户其他 Token 无法读取。停用时先移除本人 Token 的即梦组，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
+4. 新建独立分组和类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。每个启用的模型按 `jimeng-cli::<模型 ID>`（如 `jimeng-cli::happywan`）单独设置插件专属表达式 `tier("jimeng_free", 0)`。核对本人可选分组、分组倍率和 Token 的分组数量上限。只在本人 Token 的 auto 分组列表中将该组排在原官方组之前，保留原有组及顺序，不改全局 auto 顺序。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
+5. 对每个启用的模型，用该 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细。核对实际命中的插件、即梦作品扣分、零额记录及无官方重提，再验证同用户其他 Token 无法读取。停用时先移除本人 Token 的即梦组，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
 
 个人视频在 `/v1/responses` 和产物列表中返回需要原 Token 的下载链接。客户端用原来的 Bearer 请求头下载，不要给链接附加凭据。匿名签名和后台管理员预览均不能代替原 Token。其他渠道的非个人任务仍可使用原签名链接。
 
 两个并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。重启后重新观察 15 分钟，24 小时上限仍按原始开始时间计算。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
 
 安全检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和 [REST API](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)。回归覆盖跨 Token 访问、过期授权、重放、请求篡改、私网地址和下载中断。Linux 登录持久化及真实官方扣费仍需在授权环境验收。
+
+### 视频扩展发布与回退
+
+先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r2` 镜像 ID 一致。旧桥接也会返回 `/ready` 204，但只支持两个模型。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
+
+升级前用普通用户视角保存 `/api/pricing` 中这 8 个模型的官方价格。即使不启用个人渠道，共享模型也会校验官方表达式的全部 `u()` 字段，包括未命中的分支。优先检查 `billing_plugin_variants` 中官方插件的表达式，无分项时检查模型的 `billing_expr`。对照待发版的官方插件，方舟只用 `tokens`、`resolution`、`video_input`，百炼 HappyWan 只用 `seconds`、`resolution`。特别核对依赖站点配置的 Fast 和 Mini。缺价或字段不兼容时保留现有版本。升级后再比对官方分项和普通 Token 的可用模型，通过后才把扩展加入个人组。不能把即梦零价填到模型级。
+
+**撤回时，从本人 Token 的 auto 分组中移除即梦组，恢复原有组顺序。保留当前镜像、桥接、渠道和密钥。** 在途任务继续轮询，已切到百炼的 HappyWan 用原任务号查询和下载。#27 只认识方舟子任务，直接换回该镜像会使百炼子任务的原 ID 失效，已扣费用也不会因此退回。
+
+换镜像前同时核对目标镜像和 `update.sh` 健康检查失败时会恢复的镜像。只要其中一个不识别百炼子任务，就要先停止即梦接单，确认所有即梦父任务及 `task_jm_*` 百炼子任务已结清，取回所需成片且下载保留期已结束。仍需按原 ID 下载时保留兼容版本。误回退后恢复兼容镜像并按原 ID 核查，不重发生成或恢复数据库。
 
 ## 后续升级
 

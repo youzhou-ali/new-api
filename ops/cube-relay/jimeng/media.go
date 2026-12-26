@@ -18,9 +18,52 @@ import (
 )
 
 const (
-	model20    = "doubao-seedance-2-0-260128"
-	model25    = "doubao-seedance-2-5-260628"
-	maxPayload = 96 << 20
+	model20            = "doubao-seedance-2-0-260128"
+	model25            = "doubao-seedance-2-5-260628"
+	happyWan           = "happywan"
+	maxPayload         = 96 << 20
+	officialVideoLimit = 200 << 20
+)
+
+type mediaLimits struct {
+	seconds, prompt, total, images, videos, audio int
+	allowAudioOnly                                bool
+}
+
+type videoProfile struct {
+	model string
+	sizes []string
+	mediaLimits
+	fileLimits
+}
+
+type fileLimits struct {
+	refImage, video int64
+	webm            bool
+}
+
+var errReferenceUnsupported = errors.New("reference outside canvas limits")
+
+// Keep the same intersection as the public jimeng-cli task plugin. The
+// bridge checks it again before uploading references or reserving credits.
+var (
+	seed20        = mediaLimits{seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3}
+	seed25        = mediaLimits{seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, allowAudioOnly: true}
+	flash         = mediaLimits{seconds: 30, prompt: 15000, total: 20, images: 10, videos: 5, audio: 5, allowAudioOnly: true}
+	wan           = mediaLimits{seconds: 45, prompt: 20000, total: 70, images: 50, videos: 10, audio: 10}
+	files20       = fileLimits{refImage: 50 << 20, video: 50 << 20, webm: true}
+	files25       = fileLimits{refImage: 50 << 20, video: officialVideoLimit, webm: true}
+	files26       = fileLimits{refImage: 30 << 20, video: officialVideoLimit}
+	videoProfiles = map[string]videoProfile{
+		model20:                            {"seedance_2.0_vip", []string{"480p", "720p", "1080p", "4k"}, seed20, files20},
+		"doubao-seedance-2-0-fast-260128":  {"seedance_2.0_fast_vip", []string{"480p", "720p"}, seed20, files20},
+		"doubao-seedance-2-0-mini-260615":  {"seedance_2.0_mini", []string{"480p", "720p"}, seed20, files20},
+		model25:                            {"seedance_2.5", []string{"480p", "720p", "1080p"}, seed25, files25},
+		"doubao-seedance-2-5-flash-261115": {"seedance_2.5_flash", []string{"480p", "720p"}, flash, files25},
+		"doubao-seedance-2-6-261215":       {"seedance_2.6", []string{"720p", "1080p", "4k"}, seed25, files26},
+		"doubao-seedance-2-6-flash-261215": {"seedance_2.6_flash", []string{"720p", "1080p"}, flash, files26},
+		happyWan:                           {"dreamina_happywan", []string{"480p", "720p", "1080p"}, wan, files26},
+	}
 )
 
 type source struct {
@@ -59,29 +102,24 @@ type request struct {
 }
 
 func (r *request) spec() (model, mode string, ok bool) {
-	duration, images, videos, audio, total, promptLimit := 15, 9, 3, 3, 12, 4000
-	switch r.Model {
-	case model20:
-		model = "seedance_2.0_vip"
-	case model25:
-		model = "seedance_2.5"
-		duration, images, videos, audio, total, promptLimit = 30, 30, 10, 10, 50, 15000
-	default:
+	profile, known := videoProfiles[r.Model]
+	if !known {
 		return
 	}
+	model = profile.model
 	refs := r.Metadata.Content
 	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
 		return
 	}
-	if r.Seconds < 4 || r.Seconds > duration || !slices.Contains([]string{"480p", "720p", "1080p", "4k"}, r.Size) ||
+	if r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
 		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, r.Metadata.Ratio) ||
-		(r.Metadata.Audio != nil && !*r.Metadata.Audio) || len(refs) > total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > promptLimit {
+		(r.Metadata.Audio != nil && !*r.Metadata.Audio) || len(refs) > profile.total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > profile.prompt {
 		return
 	}
 	if len(refs) == 0 {
 		return model, "t2v", true
 	}
-	var frames, visual int
+	var frames, images, videos, audio int
 	for i, m := range refs {
 		kind, s := m.media()
 		if s == "" {
@@ -89,13 +127,11 @@ func (r *request) spec() (model, mode string, ok bool) {
 		}
 		switch kind {
 		case "image":
-			images--
-			visual++
+			images++
 		case "video":
-			videos--
-			visual++
+			videos++
 		case "audio":
-			audio--
+			audio++
 		}
 		if m.Role == "first_frame" || m.Role == "last_frame" {
 			if i != frames || i > 1 || (i == 0) != (m.Role == "first_frame") {
@@ -107,7 +143,7 @@ func (r *request) spec() (model, mode string, ok bool) {
 	if frames > 0 {
 		return model, "first_last_frame", frames == len(refs)
 	}
-	return model, "m2v", images >= 0 && videos >= 0 && audio >= 0 && (r.Model == model25 || visual > 0)
+	return model, "m2v", images <= profile.images && videos <= profile.videos && audio <= profile.audio && (profile.allowAudioOnly || images+videos > 0)
 }
 
 // Resolve once and dial the checked IP. Never use a system proxy, redirects,
@@ -126,9 +162,12 @@ func publicIP(addr netip.Addr) bool {
 }
 
 var mediaClient = &http.Client{
-	Timeout:       45 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true,
+	Transport: &http.Transport{
+		DisableCompression:    true,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil || port != "443" {
@@ -153,10 +192,66 @@ var mediaClient = &http.Client{
 		}},
 }
 
+// Both official video APIs accept these additional image formats by URL.
+// Check structural offsets against the file length, not just the signature.
+func officialImage(header []byte, size int64) bool {
+	switch string(header[:4]) {
+	case "II*\x00", "MM\x00*":
+		var order binary.ByteOrder = binary.LittleEndian
+		if header[0] == 'M' {
+			order = binary.BigEndian
+		}
+		offset := int64(order.Uint32(header[4:]))
+		if offset < 8 || offset+18 > size {
+			return false
+		}
+		if offset+2 <= int64(len(header)) {
+			entries := int64(order.Uint16(header[offset:]))
+			return entries > 0 && offset+2+12*entries+4 <= size
+		}
+		return true
+	case "GIF8":
+		// The first block after the optional global palette must be an
+		// image descriptor or extension, never just a logical screen.
+		offset := 13
+		if header[10]&0x80 != 0 {
+			offset += 3 * (2 << (header[10] & 7))
+		}
+		return http.DetectContentType(header) == "image/gif" &&
+			binary.LittleEndian.Uint16(header[6:]) > 0 && binary.LittleEndian.Uint16(header[8:]) > 0 &&
+			int64(offset+10) < size && (offset >= len(header) || header[offset] == 0x2c || header[offset] == 0x21)
+	}
+	if string(header[:2]) == "BM" {
+		offset := int64(binary.LittleEndian.Uint32(header[10:]))
+		dib := int64(binary.LittleEndian.Uint32(header[14:]))
+		return int64(binary.LittleEndian.Uint32(header[2:])) == size && dib >= 12 && offset >= 14+dib && offset < size
+	}
+	switch fileBrand(header) {
+	case "heic", "heix", "hevc", "hevx", "mif1", "msf1":
+		offset := binary.BigEndian.Uint32(header)
+		if offset+8 > uint32(len(header)) {
+			return false
+		}
+		next := int64(binary.BigEndian.Uint32(header[offset:]))
+		return next >= 8 && int64(offset)+next <= size
+	}
+	return false
+}
+
+// Major brand in an ISO base media file's first file-type box.
+func fileBrand(header []byte) string {
+	size := binary.BigEndian.Uint32(header)
+	if string(header[4:8]) != "ftyp" || size < 16 || size > uint32(len(header)) || size%4 != 0 {
+		return ""
+	}
+	return string(header[8:12])
+}
+
 func sourceFile(ctx context.Context, m material, dir string, index int, model string) (string, error) {
 	kind, raw := m.media()
 	var reader io.Reader
-	if strings.HasPrefix(raw, "data:") {
+	inline := strings.HasPrefix(raw, "data:")
+	if inline {
 		header, data, ok := strings.Cut(raw, ",")
 		if !ok || !strings.HasPrefix(header, "data:"+kind+"/") || !strings.HasSuffix(header, ";base64") {
 			return "", errors.New("invalid data URL")
@@ -167,6 +262,13 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 			return "", errors.New("invalid reference URL")
 		}
+		timeout := 45 * time.Second
+		if kind == "video" {
+			// Allow a 200 MiB clip over a 5 Mbit/s link, including setup.
+			timeout = 6 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 		if err != nil {
 			return "", err
@@ -179,13 +281,21 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		if resp.StatusCode != http.StatusOK {
 			return "", errors.New("reference HTTP error")
 		}
+		if kind == "video" && resp.ContentLength > officialVideoLimit {
+			return "", errors.New("reference exceeds limit")
+		}
 		reader = resp.Body
 	}
-	limit := int64(50 << 20)
-	if kind == "video" && model == model25 {
-		limit = 200 << 20
-	}
-	if kind == "audio" {
+	profile := videoProfiles[model]
+	limit := int64(50 << 20) // first and last frames
+	switch kind {
+	case "video":
+		limit = profile.video
+	case "image":
+		if m.Role == "reference_image" {
+			limit = profile.refImage
+		}
+	case "audio":
 		limit = 15 << 20
 	}
 	header := make([]byte, 512)
@@ -194,18 +304,38 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 	}
 	mime := http.DetectContentType(header)
 	ext := map[string]string{"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4", "video/webm": "webm", "audio/wave": "wav", "audio/mpeg": "mp3"}[mime]
-	// Go's MP4 sniffer does not recognize the QuickTime major brand.
-	if kind == "video" && string(header[4:12]) == "ftypqt  " {
-		size := binary.BigEndian.Uint32(header)
-		if size >= 16 && size <= uint32(len(header)) && size%4 == 0 {
+	// An official-only image is replayable only after the whole download
+	// succeeds and stays within the provider's size limit.
+	if kind == "image" && ext == "" && !inline {
+		const maxImage = 30 << 20
+		n, err := io.Copy(io.Discard, io.LimitReader(reader, maxImage+1-int64(len(header))))
+		size := n + int64(len(header))
+		if err == nil && (size < maxImage || model == happyWan && size == maxImage) && officialImage(header, size) {
+			return "", errReferenceUnsupported
+		}
+		return "", errors.New("invalid reference image")
+	}
+	// Go's MP4 sniffer requires an mp4* brand. ISO-only MP4 and QuickTime
+	// may omit it. Keep unfamiliar MP4s out of the CLI upload path.
+	officialOnly := false
+	if kind == "video" {
+		switch fileBrand(header) {
+		case "qt  ":
 			mime, ext = "video/quicktime", "mov"
+		case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9", "avc1", "dash":
+			if ext == "" {
+				mime, ext, officialOnly = "video/mp4", "mp4", true
+			}
+		}
+		if ext == "mp4" || ext == "mov" {
+			limit = officialVideoLimit
 		}
 	}
 	if kind == "audio" && header[0] == 0xff && header[1]&0xe0 == 0xe0 {
 		mime = "audio/mpeg"
 		ext = "mp3"
 	}
-	if ext == "" || !strings.HasPrefix(mime, kind+"/") {
+	if ext == "" || !strings.HasPrefix(mime, kind+"/") || (ext == "webm" && !profile.webm) {
 		return "", errors.New("unsupported reference format")
 	}
 	path := fmt.Sprintf("%s/%d.%s", dir, index, ext)
@@ -218,8 +348,23 @@ func sourceFile(ctx context.Context, m material, dir string, index int, model st
 		return "", err
 	}
 	n, err := io.Copy(file, io.LimitReader(reader, limit+1-int64(len(header))))
-	if err != nil || n+int64(len(header)) > limit {
-		return "", errors.New("reference exceeds limit or corrupt")
+	if err != nil {
+		return "", err
+	}
+	size := n + int64(len(header))
+	if size > limit {
+		return "", errors.New("reference exceeds limit")
+	}
+	if ext == "mp4" || ext == "mov" {
+		if !checkMP4(path, true) {
+			return "", errors.New("invalid reference video")
+		}
+		if officialOnly || size > profile.video {
+			if inline {
+				return "", errors.New("unsupported inline video")
+			}
+			return "", errReferenceUnsupported
+		}
 	}
 	return path, nil
 }

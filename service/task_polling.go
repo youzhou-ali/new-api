@@ -173,7 +173,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 				t = child
 			}
 		}
-		if t.Platform == "doubao" && strings.HasPrefix(t.TaskID, officialPrefix) {
+		if strings.HasPrefix(t.TaskID, officialPrefix) && string(t.Platform) == JimengOfficialPlugin(t.Properties.OriginModelName) {
 			if scheduledChildren[t.ID] {
 				continue
 			}

@@ -56,9 +56,15 @@ type job struct {
 	Spent                               *int64
 	ServiceCode                         int
 	Claimed                             bool
+	CLIOnly                             bool `json:",omitempty"`
 }
 
 func (j *job) finish(status, reason string) {
+	// A terminal failure can arrive after a restart. Never offer a paid
+	// replay when the official provider cannot consume the original inputs.
+	if status == "fallback" && j.CLIOnly {
+		status = "failed"
+	}
 	j.Status = status
 	j.Reason = reason
 	j.Ended = time.Now().Unix()
@@ -358,14 +364,14 @@ func (s *server) start(j *job, remaining int64) {
 		j.finish("failed", "storage_error")
 		return
 	}
-	q, reason := s.prepare(j.ID, r)
+	q, reason := s.prepare(j, r)
 	if q.TotalMaxCredits != nil && ((s.single > 0 && *q.TotalMaxCredits > s.single) || (s.daily > 0 && *q.TotalMaxCredits > remaining)) {
 		j.finish("failed", "budget_exceeded")
 		return
 	}
 	if reason != "" {
 		switch reason {
-		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported", "technical_failure":
+		case "login_unavailable", "insufficient_credits", "frame_ratio_unsupported", "reference_unsupported", "technical_failure":
 			j.finish("fallback", reason)
 		default:
 			j.finish("failed", reason)

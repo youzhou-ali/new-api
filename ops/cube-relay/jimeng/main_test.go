@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -171,16 +176,76 @@ func TestModelAndMediaBoundaries(t *testing.T) {
 	}
 }
 
-func TestQuickTimeReference(t *testing.T) {
+func TestVideoProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		id, model, size, excluded string
+		seconds, images           int
+		audioOnly                 bool
+	}{
+		{model20, "seedance_2.0_vip", "4k", "2k", 15, 9, false},
+		{"doubao-seedance-2-0-fast-260128", "seedance_2.0_fast_vip", "480p", "1080p", 15, 9, false},
+		{"doubao-seedance-2-0-mini-260615", "seedance_2.0_mini", "720p", "1080p", 15, 9, false},
+		{model25, "seedance_2.5", "1080p", "4k", 30, 30, true},
+		{"doubao-seedance-2-5-flash-261115", "seedance_2.5_flash", "480p", "1080p", 30, 10, true},
+		{"doubao-seedance-2-6-261215", "seedance_2.6", "4k", "480p", 30, 30, true},
+		{"doubao-seedance-2-6-flash-261215", "seedance_2.6_flash", "1080p", "480p", 30, 10, true},
+		{happyWan, "dreamina_happywan", "1080p", "4k", 45, 50, false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			r := request{Model: tc.id, Size: tc.size, Seconds: tc.seconds, Prompt: "water"}
+			r.Metadata.Ratio = "3:4"
+			model, mode, ok := r.spec()
+			require.True(t, ok)
+			assert.Equal(t, tc.model, model)
+			assert.Equal(t, "t2v", mode)
+			r.Size = tc.excluded
+			_, _, ok = r.spec()
+			assert.False(t, ok)
+			r.Size = tc.size
+			for _, seconds := range []int{3, tc.seconds + 1} {
+				r.Seconds = seconds
+				_, _, ok = r.spec()
+				assert.False(t, ok)
+			}
+			r.Seconds = 4
+			media := &source{URL: "https://cdn.example.org/test"}
+			r.Metadata.Content = []material{{Type: "audio_url", Role: "reference_audio", Audio: media}}
+			_, _, ok = r.spec()
+			assert.Equal(t, tc.audioOnly, ok)
+			r.Metadata.Content = nil
+			image := material{Type: "image_url", Role: "reference_image", Image: media}
+			for range tc.images {
+				r.Metadata.Content = append(r.Metadata.Content, image)
+			}
+			_, mode, ok = r.spec()
+			assert.True(t, ok)
+			assert.Equal(t, "m2v", mode)
+			r.Metadata.Content = append(r.Metadata.Content, image)
+			_, _, ok = r.spec()
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestReferenceVideoFormats(t *testing.T) {
+	webm := append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 1024)...)
+	clip := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(webm)}}
+	// Neither official provider accepts WebM. Do not reserve a paid replay.
+	_, err := sourceFile(t.Context(), clip, t.TempDir(), 0, "doubao-seedance-2-6-261215")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errReferenceUnsupported)
+	_, err = sourceFile(t.Context(), clip, t.TempDir(), 0, model25)
+	require.NoError(t, err)
 	// QuickTime brand from a MOV produced by ffmpeg. The HTTPS and inline
 	// paths share the same byte check and cannot rely on a filename or MIME.
 	header := "\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "
 	for _, brand := range []string{header, strings.Replace(header, "qt  ", "bad!", 1)} {
-		data := []byte(brand + strings.Repeat("x", 1024))
+		data := []byte(brand + "\x00\x00\x00\x08moov\x00\x00\x04\x08mdat" + strings.Repeat("x", 1024))
 		ref := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/quicktime;base64," + base64.StdEncoding.EncodeToString(data)}}
 		path, err := sourceFile(t.Context(), ref, t.TempDir(), 0, model25)
 		if brand != header {
 			assert.Error(t, err)
+			assert.NotErrorIs(t, err, errReferenceUnsupported)
 			continue
 		}
 		require.NoError(t, err)
@@ -189,6 +254,282 @@ func TestQuickTimeReference(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, data, got)
 	}
+}
+
+type referenceResponse func(*http.Request) (*http.Response, error)
+
+func (f referenceResponse) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestReferenceTimeouts(t *testing.T) {
+	original := mediaClient
+	t.Cleanup(func() { mediaClient = original })
+	synctest.Test(t, func(t *testing.T) {
+		client := *original
+		client.Transport = referenceResponse(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			require.True(t, ok)
+			if r.URL.Path == "/video" {
+				assert.Equal(t, 6*time.Minute, time.Until(deadline))
+			} else {
+				assert.Equal(t, 45*time.Second, time.Until(deadline))
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		mediaClient = &client
+		for _, ref := range []material{
+			{Type: "video_url", Role: "reference_video", Video: &source{URL: "https://cdn.example.org/video"}},
+			{Type: "image_url", Role: "reference_image", Image: &source{URL: "https://cdn.example.org/image"}},
+			{Type: "audio_url", Role: "reference_audio", Audio: &source{URL: "https://cdn.example.org/audio"}},
+		} {
+			_, err := sourceFile(t.Context(), ref, t.TempDir(), 0, model25)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	})
+}
+
+func inlineVideo(brand string) material {
+	clip := "\x00\x00\x00\x14ftyp" + brand + "\x00\x00\x00\x00isom\x00\x00\x00\x08moov\x00\x00\x04\x08mdat" + strings.Repeat("x", 1024)
+	return material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString([]byte(clip))}}
+}
+
+func TestLoginFailureChecksReferencesBeforeReplay(t *testing.T) {
+	_, err := sourceFile(t.Context(), inlineVideo("iso5"), t.TempDir(), 0, model20)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errReferenceUnsupported)
+	for _, tc := range []struct {
+		name, status, reason string
+		refs                 []material
+	}{
+		{"text", "fallback", "login_unavailable", nil},
+		{"private", "failed", "invalid_media", []material{{Type: "video_url", Role: "reference_video", Video: &source{URL: "https://127.0.0.1/clip.mp4"}}}},
+		{"inline", "failed", "login_unavailable", []material{inlineVideo("mp42")}},
+		{"inline-iso", "failed", "invalid_media", []material{inlineVideo("iso5")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/missing-cli"
+			var req request
+			require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+			req.Metadata.Content = tc.refs
+			body, err := json.Marshal(req)
+			require.NoError(t, err)
+			require.Equal(t, 202, bridgeRequest(s, "", string(body), s.key).Code)
+			require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+			require.NoError(t, s.step())
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, j.Status)
+			assert.Equal(t, tc.reason, j.Reason)
+			if tc.status == "fallback" {
+				assert.Equal(t, 200, bridgeRequest(s, "/claim", "", s.key).Code)
+			}
+			assert.Equal(t, 409, bridgeRequest(s, "/claim", "", s.key).Code)
+			assert.NoFileExists(t, s.path(testID, ".sealed"))
+		})
+	}
+}
+
+func TestOfficialReferenceReplay(t *testing.T) {
+	private := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "https://127.0.0.1/clip.mp4"}}
+	_, err := sourceFile(t.Context(), private, t.TempDir(), 0, model20)
+	require.ErrorContains(t, err, "private reference address")
+	assert.NotErrorIs(t, err, errReferenceUnsupported)
+
+	// Keep the large input sparse. The bridge must enforce the actual byte
+	// count even when the public HTTPS server sends no Content-Length.
+	dir := t.TempDir()
+	writeClip := func(name, brand string, size int64) {
+		t.Helper()
+		f, err := os.Create(dir + "/" + name)
+		require.NoError(t, err)
+		_, err = f.WriteString("\x00\x00\x00\x14ftyp" + brand + "\x00\x00\x00\x00isom\x00\x00\x00\x08moov")
+		require.NoError(t, err)
+		require.NoError(t, binary.Write(f, binary.BigEndian, uint32(size-28)))
+		_, err = f.WriteString("mdat")
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(size))
+		require.NoError(t, f.Close())
+	}
+	writeClip("large", "mp42", 60<<20)
+	writeClip("movie", "qt  ", 51<<20)
+	writeClip("oversized", "mp42", (200<<20)+1)
+	writeClip("iso", "iso5", 4096)
+	writeClip("avc", "avc1", 4096)
+	writeClip("dash", "dash", 4096)
+	writeClip("padded", "iso5", 4096)
+	require.NoError(t, os.Truncate(dir+"/padded", 4099))
+	writeClip("to-eof", "iso5", 4096)
+	f, err := os.OpenFile(dir+"/to-eof", os.O_WRONLY, 0600)
+	require.NoError(t, err)
+	_, err = f.WriteAt(make([]byte, 4), 28)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	assert.False(t, validMP4(dir+"/padded"))
+	assert.False(t, validMP4(dir+"/to-eof"))
+	writeClip("broken", "iso5", 4096)
+	require.NoError(t, os.Truncate(dir+"/broken", 2048))
+	writeClip("truncated", "mp42", 4096)
+	require.NoError(t, os.Truncate(dir+"/truncated", 2048))
+	require.NoError(t, os.WriteFile(dir+"/webm", append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 1024)...), 0600))
+	images := map[string]string{
+		"gif":       "GIF89a\x90\x01\x90\x01\x00\x00\x00\x2c",
+		"bmp":       "BM\x00\x04\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x10\x00\x00\x00\x14\x00\x00\x00\x01\x00\x18\x00",
+		"tiff":      "II\x2a\x00\x08\x00\x00\x00\x01\x00",
+		"heic":      "\x00\x00\x00\x14ftypheic\x00\x00\x00\x00mif1\x00\x00\x00\x20meta",
+		"fake-heic": "\x00\x00\x00\x14ftypheic\x00\x00\x00\x00mif1",
+		"fake-gif":  "GIF89a\x90\x01\x90\x01\x00\x00\x00",
+		"fake":      "BMthis is not a bitmap",
+		"bad":       "not an image",
+	}
+	original := mediaClient
+	t.Cleanup(func() { mediaClient = original })
+	mediaClient = &http.Client{Transport: referenceResponse(func(r *http.Request) (*http.Response, error) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		resp := &http.Response{StatusCode: http.StatusOK, ContentLength: -1}
+		if header, ok := images[name]; ok {
+			resp.Body = io.NopCloser(strings.NewReader(header + strings.Repeat("\x00", 1024-len(header))))
+		} else if name == "denied" {
+			resp.StatusCode, resp.Body = 403, http.NoBody
+		} else {
+			f, err := os.Open(dir + r.URL.Path)
+			if err != nil {
+				return nil, err
+			}
+			resp.Body = f
+		}
+		return resp, nil
+	})}
+	t.Run("login unavailable", func(t *testing.T) {
+		s := bridgeForTest(t)
+		s.binary = s.dir + "/missing-cli"
+		for _, tc := range []struct{ name, status, reason string }{
+			{"denied", "failed", "invalid_media"},
+			{"truncated", "failed", "invalid_media"},
+			{"webm", "failed", "login_unavailable"},
+			{"iso", "fallback", "login_unavailable"},
+		} {
+			var req request
+			require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+			req.Metadata.Content = []material{{Type: "video_url", Role: "reference_video", Video: &source{URL: "https://cdn.example.org/" + tc.name}}}
+			b, err := json.Marshal(req)
+			require.NoError(t, err)
+			j, err := s.enqueue(testID+tc.name, b, req)
+			require.NoError(t, err)
+			s.start(&j, 0)
+			assert.Equal(t, tc.status, j.Status, tc.name)
+			assert.Equal(t, tc.reason, j.Reason, tc.name)
+		}
+	})
+	for _, tc := range []struct {
+		model, file string
+		fallback    bool
+	}{
+		{"doubao-seedance-2-0-fast-260128", "large", true},
+		{"doubao-seedance-2-0-mini-260615", "large", true},
+		{model20, "large", true},
+		{model20, "movie", true},
+		{model20, "oversized", false},
+		{happyWan, "iso", true},
+		{model25, "avc", true},
+		{model25, "dash", true},
+		{model20, "padded", true},
+		{model20, "to-eof", true},
+		{model25, "gif", true},
+		{happyWan, "bmp", true},
+		{model20, "tiff", true},
+		{"doubao-seedance-2-6-261215", "heic", true},
+		{model20, "bad", false},
+		{happyWan, "fake", false},
+		{model20, "fake-heic", false},
+		{model20, "fake-gif", false},
+		{happyWan, "broken", false},
+		{model20, "denied", false},
+		{model25, "gif+denied", false},
+	} {
+		t.Run(tc.model+"/"+tc.file, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/test-cli"
+			require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+echo "$1 $2" >> "$(dirname "$0")/calls"
+echo '{"ok":true,"data":{"userId":17}}'
+`), 0700))
+			var req request
+			require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+			req.Model = tc.model
+			for _, name := range strings.Split(tc.file, "+") {
+				ref := &source{URL: "https://cdn.example.org/" + name}
+				m := material{Type: "video_url", Role: "reference_video", Video: ref}
+				if _, ok := images[name]; ok {
+					m = material{Type: "image_url", Role: "reference_image", Image: ref}
+				}
+				req.Metadata.Content = append(req.Metadata.Content, m)
+			}
+			b, err := json.Marshal(req)
+			require.NoError(t, err)
+			require.Equal(t, 202, bridgeRequest(s, "", string(b), s.key).Code)
+			require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+			require.NoError(t, s.step())
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			assert.Zero(t, j.Reserved)
+			calls, err := os.ReadFile(s.dir + "/calls")
+			require.NoError(t, err)
+			assert.Equal(t, "auth account\n", string(calls))
+			if tc.fallback {
+				require.Equal(t, "fallback", j.Status, j.Reason)
+				assert.Equal(t, "reference_unsupported", j.Reason)
+				reply := bridgeRequest(s, "/claim", "", s.key)
+				require.Equal(t, 200, reply.Code)
+				assert.Equal(t, b, reply.Body.Bytes())
+			} else {
+				assert.Equal(t, "failed", j.Status)
+				assert.Equal(t, "invalid_media", j.Reason)
+			}
+			assert.Equal(t, 409, bridgeRequest(s, "/claim", "", s.key).Code)
+		})
+	}
+}
+
+func TestInlineVideoCannotReplayAfterRestart(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account") data='{"userId":17,"availableCredits":"1000"}';;
+  "resource upload") data='{"resourceId":"ref"}';;
+  "node create") data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"m2v","durationSeconds":5,"ratio":"16:9","resolution":"720p","outputCount":1,"references":[{"id":"ref"}]}}}';;
+  "node quote") data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}';;
+  "node confirm") data='{"creditCeiling":30,"creditConfirmationToken":"private"}';;
+  "node run") data='{}';;
+  "operation status") data='{"state":"failed","resources":[{"state":"failed","serviceCode":503}]}';;
+  *) exit 2;;
+esac
+echo '{"ok":true,"data":'"$data"'}'
+`), 0700))
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	req.Metadata.Content = []material{inlineVideo("mp42")}
+	b, err := json.Marshal(req)
+	require.NoError(t, err)
+	require.Equal(t, 202, bridgeRequest(s, "", string(b), s.key).Code)
+	require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+	require.NoError(t, s.step())
+	j, err := s.read(testID)
+	require.NoError(t, err)
+	require.Equal(t, "running", j.Status, j.Reason)
+	restart, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	restart.binary, restart.owner, restart.project = s.binary, s.owner, s.project
+	require.NoError(t, restart.step())
+	j, err = restart.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, "technical_failure", j.Reason)
+	assert.Equal(t, "failed", j.Status)
+	assert.Equal(t, 409, bridgeRequest(restart, "/claim", "", s.key).Code)
+	assert.NoFileExists(t, s.path(testID, ".sealed"))
 }
 
 func TestInconclusiveJobsReleaseSlotsAfterRestart(t *testing.T) {
@@ -378,10 +719,11 @@ esac
 	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
 	req.Metadata.Content = []material{{Type: "image_url", Role: "reference_image",
 		Image: &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}}}
-	_, reason := s.prepare(testID, req)
+	j := job{result: result{ID: testID}}
+	_, reason := s.prepare(&j, req)
 	assert.Equal(t, "technical_failure", reason)
 	require.NoError(t, os.WriteFile(s.dir+"/tls", nil, 0600))
-	_, reason = s.prepare(testID, req)
+	_, reason = s.prepare(&j, req)
 	assert.Equal(t, "connection_verification_failed", reason)
 	calls, err := os.ReadFile(s.dir + "/uploads")
 	require.NoError(t, err)

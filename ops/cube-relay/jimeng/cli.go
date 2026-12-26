@@ -114,7 +114,7 @@ func preflightFailure(code int, reason string) string {
 
 // prepare creates an inert draft. Only run(), after the durable reservation,
 // is allowed to dispatch a billable operation.
-func (s *server) prepare(id string, r request) (receipt, string) {
+func (s *server) prepare(j *job, r request) (receipt, string) {
 	model, mode, ok := r.spec()
 	if !ok {
 		return receipt{}, "invalid_request"
@@ -123,10 +123,8 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	if code == 40007 {
 		return receipt{}, "connection_verification_failed"
 	}
-	if code != 0 || account.UserID == "" {
-		return receipt{}, "login_unavailable"
-	}
-	if account.UserID.String() != s.owner {
+	loginUnavailable := code != 0 || account.UserID == ""
+	if account.UserID != "" && account.UserID.String() != s.owner {
 		return receipt{}, "owner_mismatch"
 	}
 	dir, err := os.MkdirTemp(s.dir, "refs-")
@@ -141,20 +139,45 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 	for i, b := range nodeID {
 		nodeID[i] = "0123456789abcdefghjkmnpqrstvwxyz"[b&31]
 	}
-	args := []string{"node", "create", "video", "--mode", mode, "--project-id", s.project, "--title", "Cube · " + id,
+	resolution := r.Size
+	if r.Model == happyWan {
+		resolution = strings.ToUpper(resolution)
+	}
+	args := []string{"node", "create", "video", "--mode", mode, "--project-id", s.project, "--title", "Cube · " + j.ID,
 		"--node-id", "node_" + string(nodeID), "--update-id", newUUID(),
-		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", r.Size,
+		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", resolution,
 		"--prompt=" + strings.ReplaceAll(r.Prompt, "{{", `\{{`)}
 	if ratio != "" {
 		args = append(args, "--ratio", ratio)
 	}
-	var ids []string
+	// Check every reference before allowing a paid replay. An unsupported
+	// first item must not hide a later denied URL or malformed download.
+	paths := make([]string, len(r.Metadata.Content))
+	officialOnly := false
 	for i, m := range r.Metadata.Content {
-		kind, _ := m.media()
 		path, err := sourceFile(s.ctx, m, dir, i, r.Model)
+		if errors.Is(err, errReferenceUnsupported) {
+			officialOnly = true
+			continue
+		}
 		if err != nil {
 			return receipt{}, "invalid_media"
 		}
+		if m.Video != nil && (strings.HasPrefix(m.Video.URL, "data:") || strings.HasSuffix(path, ".webm")) {
+			j.CLIOnly = true
+		}
+		paths[i] = path
+	}
+	if loginUnavailable {
+		return receipt{}, "login_unavailable"
+	}
+	if officialOnly {
+		return receipt{}, "reference_unsupported"
+	}
+	var ids []string
+	for i, path := range paths {
+		m := r.Metadata.Content[i]
+		kind, _ := m.media()
 		up, c := s.preflight("resource", "upload", "--project-id", s.project, "--type", kind, "--file", path, "--resource-id", newUUID())
 		if c != 0 || up.ResourceID == "" {
 			return receipt{}, preflightFailure(c, "upload_failed")
@@ -181,7 +204,7 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		return receipt{}, preflightFailure(c, "draft_failed")
 	}
 	g := draft.Node.Generation
-	if g.Model != model || g.Mode != mode || (ratio != "" && g.Ratio != ratio) || g.DurationSeconds != r.Seconds || g.Resolution != r.Size || g.OutputCount != 1 || len(g.References) != len(ids) {
+	if g.Model != model || g.Mode != mode || (ratio != "" && g.Ratio != ratio) || g.DurationSeconds != r.Seconds || !strings.EqualFold(g.Resolution, r.Size) || g.OutputCount != 1 || len(g.References) != len(ids) {
 		return receipt{}, "draft_mismatch"
 	}
 	for i, ref := range g.References {
@@ -303,7 +326,7 @@ func (s *server) poll(j *job) {
 		return
 	}
 	j.recordCharge(res.ResourceID, info)
-	if info.Video.Resolution != "" && info.Video.Resolution != j.Size ||
+	if info.Video.Resolution != "" && !strings.EqualFold(info.Video.Resolution, j.Size) ||
 		info.Video.DurationSeconds > 0 && math.Abs(info.Video.DurationSeconds-float64(j.Seconds)) > 0.5 {
 		j.finish("failed", "unexpected_video_specification")
 		return
@@ -339,6 +362,10 @@ func (j *job) recordCharge(id string, info receipt) {
 }
 
 func validMP4(path string) bool {
+	return checkMP4(path, false)
+}
+
+func checkMP4(path string, reference bool) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -353,6 +380,12 @@ func validMP4(path string) bool {
 	var header [8]byte
 	var movie, media bool
 	for offset := int64(0); offset < stat.Size(); {
+		remaining := stat.Size() - offset
+		// Some reference encoders append a partial word after the last
+		// complete box. A generated file must always end on a box boundary.
+		if reference && remaining < 8 {
+			return movie && media
+		}
 		if _, err = f.ReadAt(header[:], offset); err != nil {
 			return false
 		}
@@ -360,6 +393,10 @@ func validMP4(path string) bool {
 		kind := string(header[4:])
 		if offset == 0 && kind != "ftyp" {
 			return false
+		}
+		if reference && size == 0 && kind == "mdat" {
+			// A final mdat may run to EOF. It must contain media bytes.
+			return movie && remaining > 8
 		}
 		if size == 1 {
 			if _, err = f.ReadAt(header[:], offset+8); err != nil {
@@ -370,7 +407,7 @@ func validMP4(path string) bool {
 				return false
 			}
 		}
-		if size < 8 || size > stat.Size()-offset {
+		if size < 8 || size > remaining {
 			return false
 		}
 		movie = movie || kind == "moov"

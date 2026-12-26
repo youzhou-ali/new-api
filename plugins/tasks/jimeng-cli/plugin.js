@@ -1,6 +1,18 @@
-// Only the intersection of the public Seedance API and the account's Canvas CLI.
-// Throwing during candidate decoding leaves the unmodified request to Doubao.
-const MODELS = { "doubao-seedance-2-0-260128": 15, "doubao-seedance-2-5-260628": 30 };
+// Rejected candidates leave the original request to Doubao or Alibaba.
+// The bridge checks media bytes and prevents replay of CLI-only inputs.
+const SEED20 = { seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3, audioOnly: false };
+const SEED25 = { seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, audioOnly: true };
+const FLASH = { ...SEED25, total: 20, images: 10, videos: 5, audio: 5 };
+const MODELS = {
+  "doubao-seedance-2-0-260128": { ...SEED20, sizes: ["480p", "720p", "1080p", "4k"] },
+  "doubao-seedance-2-0-fast-260128": { ...SEED20, sizes: ["480p", "720p"] },
+  "doubao-seedance-2-0-mini-260615": { ...SEED20, sizes: ["480p", "720p"] },
+  "doubao-seedance-2-5-260628": { ...SEED25, sizes: ["480p", "720p", "1080p"] },
+  "doubao-seedance-2-5-flash-261115": { ...FLASH, sizes: ["480p", "720p"] },
+  "doubao-seedance-2-6-261215": { ...SEED25, sizes: ["720p", "1080p", "4k"] },
+  "doubao-seedance-2-6-flash-261215": { ...FLASH, sizes: ["720p", "1080p"] },
+  happywan: { seconds: 45, prompt: 20000, total: 70, images: 50, videos: 10, audio: 10, audioOnly: false, sizes: ["480p", "720p", "1080p"], defaultSize: "1080p" },
+};
 const RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
 const IMAGE_LIMIT = 30 * 1024 * 1024;
 
@@ -8,10 +20,10 @@ export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.0.0",
+  version: "1.1.0",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
-  description: { en: "Personal Seedance video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 视频" },
+  description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
   models: Object.keys(MODELS),
   protocols: ["openai_video"],
   fetchMode: "per_task",
@@ -21,7 +33,7 @@ export const meta = {
 };
 
 function check(ok) {
-  if (!ok) throw new Error("This request requires the official Seedance channel");
+  if (!ok) throw new Error("This request requires the official video channel");
 }
 
 function object(value, allowed) {
@@ -47,7 +59,8 @@ function decodeRequest(ctx) {
     }
   }
   object(req, ["model", "prompt", "seconds", "duration", "size", "resolution", "ratio", "generate_audio", "metadata", "metadata_json", "content", "input_reference", "image"]);
-  check(req.model === ctx.model && MODELS[ctx.model] && typeof req.prompt === "string" && req.prompt.trim() && req.prompt.length <= (MODELS[ctx.model] === 15 ? 4000 : 15000) && !req.prompt.includes("\u0000"));
+  const profile = MODELS[ctx.model];
+  check(req.model === ctx.model && profile && typeof req.prompt === "string" && req.prompt.trim() && req.prompt.length <= profile.prompt && !req.prompt.includes("\u0000"));
   check(req.metadata_json === undefined || (form && req.metadata === undefined));
   const raw = req.metadata ?? req.metadata_json ?? {};
   const meta = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
@@ -59,11 +72,11 @@ function decodeRequest(ctx) {
   const duration = param("duration");
   const seconds = Number(req.seconds ?? duration);
   check((typeof (req.seconds ?? duration) === "number" || typeof (req.seconds ?? duration) === "string") &&
-    Number.isInteger(seconds) && seconds >= 4 && seconds <= MODELS[ctx.model] && (duration === undefined || seconds === Number(duration)));
+    Number.isInteger(seconds) && seconds >= 4 && seconds <= profile.seconds && (duration === undefined || seconds === Number(duration)));
   const resolution = param("resolution");
-  const size = String(req.size ?? resolution ?? "720p").toLowerCase();
+  const size = String(req.size ?? resolution ?? profile.defaultSize ?? "720p").toLowerCase();
   check(resolution === undefined || size === String(resolution).toLowerCase());
-  check(["480p", "720p", "1080p"].includes(size) || (size === "4k" && MODELS[ctx.model] === 15));
+  check(profile.sizes.includes(size));
   const ratio = param("ratio");
   check(ratio === undefined || RATIOS.includes(ratio));
   const audio = param("generate_audio");
@@ -92,6 +105,8 @@ function decodeRequest(ctx) {
     object(item, ["type", "role", item.type]);
     object(item[item.type], ["url"]);
     reference(item[item.type].url);
+    // Bailian requires a URL for reference videos, including paid replays.
+    if (ctx.model === "happywan" && item.type === "video_url") check(/^https:\/\/\S+$/i.test(item.video_url.url));
     if (item.role === "first_frame" || item.role === "last_frame") {
       check(item.type === "image_url" && (item.role === "first_frame" ? !refs.length : refs.length === 1 && refs[0].role === "first_frame"));
     } else {
@@ -101,13 +116,12 @@ function decodeRequest(ctx) {
     }
     refs.push(item);
   }
-  const v2 = MODELS[ctx.model] === 15;
-  // Ark defaults to adaptive. Canvas follows a first frame, but cannot
+  // The official APIs default to adaptive. Canvas follows a first frame, but cannot
   // promise adaptive framing for text or multimodal references.
   check(ratio !== undefined || refs[0]?.role === "first_frame");
-  check(refs.length <= (v2 ? 12 : 50) && counts.image_url <= (v2 ? 9 : 30) &&
-    counts.audio_url <= (v2 ? 3 : 10) && counts.video_url <= (v2 ? 3 : 10));
-  check(!v2 || !counts.audio_url || counts.video_url || counts.image_url);
+  check(refs.length <= profile.total && counts.image_url <= profile.images &&
+    counts.audio_url <= profile.audio && counts.video_url <= profile.videos);
+  check(profile.audioOnly || !counts.audio_url || counts.video_url || counts.image_url);
   const metadata = {};
   if (ratio) metadata.ratio = ratio;
   if (refs.length) metadata.content = refs;
@@ -129,7 +143,7 @@ export const protocols = {
         status: statusMap[task.status] || "unknown", progress: Number(String(task.progress || "0").replace("%", "")),
         created_at: task.created_at, completed_at: task.updated_at,
       };
-      if (Number.isInteger(data.duration)) out.seconds = String(data.duration);
+      if (Number.isFinite(data.duration) && data.duration > 0) out.seconds = String(data.duration);
       if (data.resolution) out.size = data.resolution;
       if (task.status === "FAILURE") out.error = { code: "generation_failed", message: task.fail_reason || "Generation failed" };
       return out;
