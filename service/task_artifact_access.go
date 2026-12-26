@@ -96,6 +96,16 @@ func ValidateTaskArtifactBaseURL(raw string) error {
 // TaskPublicAddress wins when configured; ServerAddress is the only fallback.
 // Request Host headers are intentionally not involved.
 func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
+	return taskArtifactContentURL(taskID, artifactKey, true)
+}
+
+// Token-bound artifacts use the same route with Bearer authentication. An
+// access query would select anonymous authentication even with a valid token.
+func BuildTokenTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
+	return taskArtifactContentURL(taskID, artifactKey, false)
+}
+
+func taskArtifactContentURL(taskID, artifactKey string, signed bool) (string, error) {
 	taskID = strings.TrimSpace(taskID)
 	artifactKey = strings.TrimSpace(artifactKey)
 	if taskID == "" || len(taskID) > maxTaskArtifactTaskIDLength ||
@@ -115,11 +125,6 @@ func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
 		return "", err
 	}
 
-	access, err := IssueTaskArtifactAccess(taskID, artifactKey)
-	if err != nil {
-		return "", err
-	}
-
 	basePath := strings.TrimRight(baseURL.Path, "/")
 	escapedBasePath := strings.TrimRight(baseURL.EscapedPath(), "/")
 	suffixPath := fmt.Sprintf("/v1/tasks/%s/artifacts/%s/content", taskID, artifactKey)
@@ -130,6 +135,13 @@ func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
 	)
 	baseURL.Path = basePath + suffixPath
 	baseURL.RawPath = escapedBasePath + escapedSuffixPath
+	if !signed {
+		return baseURL.String(), nil
+	}
+	access, err := IssueTaskArtifactAccess(taskID, artifactKey)
+	if err != nil {
+		return "", err
+	}
 	query := baseURL.Query()
 	query.Set(TaskArtifactAccessQueryParameter, access)
 	baseURL.RawQuery = query.Encode()

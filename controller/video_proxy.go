@@ -223,13 +223,20 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
-	if err := validateTaskMediaURL(rawURL, proxy); err != nil {
-		return &taskMediaProxyError{
-			status: http.StatusBadGateway, code: "artifact_request_rejected",
-			message: "Artifact request was rejected", err: err,
-		}
+	private := task.Platform == service.JimengCLI && channel.GetBaseURL() != "" && channel.GetBaseURL() == service.JimengURL() &&
+		proxy == "" && (method == http.MethodGet || method == http.MethodHead) && rawURL == channel.GetBaseURL()+"/jobs/"+task.TaskID+"/content"
+	if task.Platform == service.JimengCLI && !private {
+		return &taskMediaProxyError{status: http.StatusBadGateway, code: "artifact_request_rejected", message: "Unexpected personal video destination", err: errTaskMediaRequestRejected}
 	}
+	if !private {
+		if err := validateTaskMediaURL(rawURL, proxy); err != nil {
+			return &taskMediaProxyError{
+				status: http.StatusBadGateway, code: "artifact_request_rejected",
+				message: "Artifact request was rejected", err: err,
+			}
+		}
 
+	}
 	client := service.GetSSRFProtectedHTTPClient()
 	if proxy != "" {
 		client, err = service.GetHttpClientWithProxySettings(proxy, setting)
@@ -262,7 +269,11 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		req.Header.Set(name, value)
 	}
 
-	client = taskMediaRedirectClient(client, proxy, c, clientHeaders, descriptor.Credentialless)
+	if private {
+		client = service.JimengClient
+	} else {
+		client = taskMediaRedirectClient(client, proxy, c, clientHeaders, descriptor.Credentialless)
+	}
 	clientWithoutBodyTimeout := *client
 	clientWithoutBodyTimeout.Timeout = 0
 	resp, err := doTaskMediaRequest(&clientWithoutBodyTimeout, req, taskMediaResponseHeaderTimeout)

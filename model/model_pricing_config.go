@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -426,6 +427,11 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			var err error
 			if plugins := generation.PluginsByModel(name); len(plugins) > 0 {
 				for _, plugin := range plugins {
+					// The personal CLI requires an explicit zero-price override at
+					// submission. It can never inherit the official model price.
+					if plugin.Meta.Key == constant.TaskPlatformJimengCLI {
+						continue
+					}
 					_, overridden := variants[plugin.Meta.Key]
 					_, wasOverridden := previousVariants[plugin.Meta.Key]
 					if overridden || (unchanged && !wasOverridden && len(plugins) == 1) {

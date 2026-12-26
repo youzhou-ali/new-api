@@ -69,7 +69,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if err != nil {
 		return service.TaskErrorWrapper(err, "get_origin_task_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
-	if !exist {
+	if !exist || !service.TaskTokenAllowed(originTask, c.GetInt("token_id")) {
 		return service.TaskErrorWrapperLocal(errors.New("task_origin_not_exist"), "task_not_exist", http.StatusBadRequest)
 	}
 
@@ -212,7 +212,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	// buildSubmitRequest runs during validation and the unreleased plugin
 	// contract exposes this host-generated id to that hook.
-	if info.PublicTaskID == "" {
+	if replay := service.JimengReplayID(c.Request.Context()); replay != "" {
+		if platform != "doubao" {
+			return nil, service.TaskErrorWrapperLocal(errors.New("official channel required"), "invalid_channel", http.StatusForbidden)
+		}
+		info.PublicTaskID = replay
+	} else if info.PublicTaskID == "" {
 		info.PublicTaskID = model.GenerateTaskID()
 	}
 	adaptor.Init(info)
@@ -260,6 +265,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
 	exprStr, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
+	if pluginKey == service.JimengCLI {
+		if !service.JimengOwner(info.TokenId) || info.ChannelBaseUrl == "" || info.ChannelBaseUrl != service.JimengURL() || info.ChannelSetting.Proxy != "" || info.UpstreamModelName != modelName || c.Request.URL.Path != "/v1/videos" {
+			return nil, service.TaskErrorWrapperLocal(errors.New("personal video channel unavailable"), "invalid_channel", http.StatusForbidden)
+		}
+		price, ok := billing_setting.GetPluginBillingExpr(pluginKey, modelName)
+		if !ok || price != `tier("jimeng_free", 0)` || exprStr != price {
+			return nil, service.TaskErrorWrapperLocal(errors.New("personal video channel requires explicit zero pricing"), "model_price_error", http.StatusBadRequest)
+		}
+	}
 	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	if useTiered {
 		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
@@ -295,7 +309,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		groupRatioInfo := helper.HandleGroupRatio(c, info)
 		quota, clamp := common.QuotaRoundChecked(cost * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		noteTaskQuotaClamp(info, clamp)
-		priceData = types.PriceData{Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
+		priceData = types.PriceData{FreeModel: pluginKey == service.JimengCLI, Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
 		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
@@ -348,8 +362,18 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		return nil, service.TaskErrorWrapper(err, "build_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
 
+	var replayState []byte
+	if pluginKey == service.JimengCLI {
+		replayState, err = service.JimengRequestState(requestBody)
+		if err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+		}
+	}
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
+	if err != nil && pluginKey == service.JimengCLI && c.Request.Context().Err() == nil {
+		resp, err = service.RecoverJimengSubmission(c.Request.Context(), info.PublicTaskID, info.ApiKey)
+	}
 	if err != nil {
 		failure := service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 		// A disconnected synchronous Ark audio request may already be billable.
@@ -377,6 +401,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	if parsed == nil {
 		return nil, service.TaskErrorWrapperLocal(errors.New("task adaptor returned an empty response"), "plugin_submit_response_invalid", http.StatusBadGateway)
+	}
+
+	if len(replayState) > 0 {
+		parsed.PluginState = replayState
 	}
 
 	// 11. 提交后计费调整：让适配器根据上游实际返回调整 OtherRatios
@@ -486,7 +514,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
 		return
 	}
-	if !exist || !originTask.ResultRetrievable() {
+	if !exist || !service.TaskTokenAllowed(originTask, c.GetInt("token_id")) || !originTask.ResultRetrievable() {
 		taskResp = service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
 		return
 	}

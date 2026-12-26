@@ -1,0 +1,401 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const testID = "task_12345678901234567890123456789012"
+const testPayload = `{"model":"doubao-seedance-2-0-260128","prompt":"a drop of water","seconds":5,"size":"720p","metadata":{"ratio":"16:9"}}`
+
+func bridgeForTest(t *testing.T) *server {
+	t.Helper()
+	s, err := newServer(t.Context(), t.TempDir(), strings.Repeat("a", 40))
+	require.NoError(t, err)
+	s.project, s.owner = "canvas", "17"
+	return s
+}
+
+func bridgeRequest(s *server, path, data, key string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/jobs/"+testID+path, strings.NewReader(data))
+	r.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func TestSingleUseOfficialClaim(t *testing.T) {
+	s := bridgeForTest(t)
+	require.Equal(t, 401, bridgeRequest(s, "", testPayload, "bad").Code)
+	require.Equal(t, 400, bridgeRequest(s, "", strings.Replace(testPayload, "720p", "auto", 1), s.key).Code)
+	for range 2 {
+		require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+	}
+	require.Equal(t, 409, bridgeRequest(s, "", strings.Replace(testPayload, "720p", "480p", 1), s.key).Code)
+	b, err := os.ReadFile(s.path(testID, ".sealed"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "drop of water")
+	require.NoError(t, s.step())
+	j, err := s.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, "staged", j.Status, "no credits before relay commit")
+	require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+	require.Equal(t, 409, bridgeRequest(s, "/claim", "", s.key).Code)
+	j.finish("fallback", "insufficient_credits")
+	require.NoError(t, s.save(j))
+	require.Equal(t, 401, bridgeRequest(s, "/claim", "", "wrong").Code)
+	var wg sync.WaitGroup
+	responses := make(chan *httptest.ResponseRecorder, 4)
+	for range cap(responses) {
+		wg.Go(func() { responses <- bridgeRequest(s, "/claim", "", s.key) })
+	}
+	wg.Wait()
+	close(responses)
+	var codes []int
+	for w := range responses {
+		codes = append(codes, w.Code)
+		if w.Code == 200 {
+			assert.JSONEq(t, testPayload, w.Body.String())
+		}
+	}
+	assert.ElementsMatch(t, []int{200, 409, 409, 409}, codes)
+	restarted, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(s.path(testID, ".sealed"), b, 0600))
+	assert.Equal(t, 409, bridgeRequest(restarted, "/claim", "", s.key).Code)
+}
+
+func TestCreditReservationAndLostReceipt(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	// A run whose response is lost must be recovered by submit id after
+	// restarting. The CLI process sees neither the channel nor the client key.
+	const cli = `#!/bin/sh
+set -eu
+test -z "${JIMENG_BRIDGE_KEY:-}" || exit 1
+shift 3
+case "$1 $2" in
+ "auth account") data='{"userId":17,"availableCredits":"1000"}';;
+ "node create") data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"t2v","durationSeconds":5,"ratio":"16:9","resolution":"720p","outputCount":1}}}';;
+ "node quote")
+   # A transient quote failure before generation is safe to retry.
+   if [ ! -f "$(dirname "$0")/quoted" ]; then
+     touch "$(dirname "$0")/quoted"
+     echo '{"ok":false,"error":{"code":40006}}'
+     exit 1
+   fi
+   data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}' ;;
+ "node confirm") data='{"creditCeiling":30,"creditConfirmationToken":"private"}';;
+ "node run") echo run >> "$(dirname "$0")/runs"; echo '{"ok":false,"error":{"code":40008}}'; exit 1;;
+ "operation status") data='{"state":"failed","resources":[{"state":"failed","serviceCode":20057}]}';;
+ *) exit 2;;
+esac
+echo '{"ok":true,"data":'"$data"'}'
+`
+	require.NoError(t, os.WriteFile(s.binary, []byte(cli), 0700))
+	t.Setenv("JIMENG_BRIDGE_KEY", s.key)
+	s.daily = 30
+	require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+	require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+	require.NoError(t, s.step())
+	first, err := s.read(testID)
+	require.NoError(t, err)
+	assert.NotEmpty(t, first.Submit)
+	assert.Equal(t, "running", first.Status)
+	assert.Equal(t, int64(30), first.Reserved)
+	secondID := testID + "b"
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	_, err = s.enqueue(secondID, []byte(testPayload), req)
+	require.NoError(t, err)
+	_, err = s.activate(secondID)
+	require.NoError(t, err)
+	restart, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	restart.binary, restart.project, restart.owner, restart.daily = s.binary, s.project, s.owner, s.daily
+	require.NoError(t, restart.step())
+	checked, err := restart.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, first.Submit, checked.Submit)
+	assert.Equal(t, "invalid_reference_video_resolution", checked.Reason)
+	assert.Equal(t, "failed", checked.Status)
+	second, err := restart.read(secondID)
+	require.NoError(t, err)
+	assert.Equal(t, "budget_exceeded", second.Reason)
+	assert.NoFileExists(t, s.path(testID, ".sealed"))
+	calls, err := os.ReadFile(s.dir + "/runs")
+	require.NoError(t, err)
+	assert.Equal(t, "run\n", string(calls))
+}
+
+func TestModelAndMediaBoundaries(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "169.254.169.254", "100.64.0.1", "10.0.0.1", "::ffff:192.168.2.1", "::1", "fe80::1", "fd00::1"} {
+		assert.False(t, publicIP(netip.MustParseAddr(host)), host)
+	}
+	assert.True(t, publicIP(netip.MustParseAddr("8.8.8.8")))
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	req.Metadata.Ratio = ""
+	_, _, valid := req.spec()
+	assert.False(t, valid, "no implicit landscape default")
+	req.Metadata.Content = []material{{Type: "image_url", Role: "first_frame", Image: &source{URL: "https://cdn.example.org/frame.png"}}}
+	_, _, valid = req.spec()
+	assert.True(t, valid)
+	req.Metadata.Ratio = "16:9"
+	ref := &source{URL: "data:audio/wav;base64,AA=="}
+	req.Metadata.Content = []material{{Type: "audio_url", Role: "reference_audio", Audio: ref}}
+	_, _, ok := req.spec()
+	assert.False(t, ok)
+	req.Model = model25
+	req.Seconds = 30
+	_, mode, ok := req.spec()
+	assert.True(t, ok)
+	assert.Equal(t, "m2v", mode)
+	req.Seconds = 31
+	_, _, ok = req.spec()
+	assert.False(t, ok)
+	for _, code := range []int{0, 20057, 401, 403, -1, 500, 502, 503, 504, 40005, 40006, 40007, 40008} {
+		j := job{}
+		j.reject(code)
+		assert.Equal(t, code >= 500 && code <= 504, j.Status == "fallback")
+	}
+}
+
+func TestQuickTimeReference(t *testing.T) {
+	// QuickTime brand from a MOV produced by ffmpeg. The HTTPS and inline
+	// paths share the same byte check and cannot rely on a filename or MIME.
+	header := "\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  "
+	for _, brand := range []string{header, strings.Replace(header, "qt  ", "bad!", 1)} {
+		data := []byte(brand + strings.Repeat("x", 1024))
+		ref := material{Type: "video_url", Role: "reference_video", Video: &source{URL: "data:video/quicktime;base64," + base64.StdEncoding.EncodeToString(data)}}
+		path, err := sourceFile(t.Context(), ref, t.TempDir(), 0, model25)
+		if brand != header {
+			assert.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		assert.True(t, strings.HasSuffix(path, ".mov"))
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, data, got)
+	}
+}
+
+func TestInconclusiveJobsReleaseSlotsAfterRestart(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2 $3" in
+  "operation status missing") exit 1;;
+  "operation status done") echo '{"ok":true,"data":{"state":"succeeded","resources":[{"resourceId":"r","state":"succeeded"}]}}';;
+  "resource get "*) echo '{"ok":true,"data":{"status":"success","creditsAmount":9}}';;
+  "resource download "*) exit 1;;
+  "auth account "*) echo '{"ok":true,"data":{"userId":19}}';;
+  *) echo unexpected >> "$(dirname "$0")/unexpected"; exit 1;;
+esac
+`), 0700))
+	ready := func() int {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/ready", nil))
+		return w.Code
+	}
+	ids := []string{testID + "a", testID + "b"}
+	for i, id := range ids {
+		require.NoError(t, s.save(job{result: result{ID: id, Status: "running"}, Submit: []string{"missing", "done"}[i],
+			Created: time.Now().Unix(), Day: today(), Reserved: 10}))
+	}
+	require.NoError(t, s.step())
+	assert.Equal(t, 503, ready())
+	require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+	require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+	for _, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		require.Equal(t, "running", j.Status)
+		// Advance only the persisted observation clock.
+		j.UnconfirmedSince = time.Now().Add(-16 * time.Minute).Unix()
+		require.NoError(t, s.save(j))
+	}
+	restarted, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	restarted.binary, restarted.owner = s.binary, s.owner
+	s = restarted
+	require.NoError(t, s.step())
+	// A long outage followed by a single unsuccessful poll is not 15
+	// minutes of continuous online observation. The queued job still waits.
+	assert.Equal(t, 503, ready())
+	waiting, err := s.read(testID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", waiting.Status)
+	for _, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		require.Equal(t, "running", j.Status)
+		j.UnconfirmedSince = time.Now().Add(-16 * time.Minute).Unix()
+		require.NoError(t, s.save(j))
+	}
+	require.NoError(t, s.step())
+	assert.Equal(t, 204, ready())
+	queued, err := s.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, "owner_mismatch", queued.Reason, "new work can proceed, but an unexpected account cannot generate")
+	assert.Equal(t, "failed", queued.Status)
+	for i, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", j.Status)
+		assert.Equal(t, []string{"submission_unconfirmed", "download_failed"}[i], j.Reason)
+		assert.Equal(t, int64(10), j.Reserved)
+		assert.NotEmpty(t, j.Submit)
+		if i == 1 {
+			require.NotNil(t, j.Spent)
+			assert.Equal(t, int64(9), *j.Spent)
+		}
+	}
+	assert.NoFileExists(t, s.dir+"/unexpected")
+}
+
+func TestResourceCancellationAndAbsoluteDeadline(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$3" in
+  expired) exit 1;;
+  *) echo '{"ok":true,"data":{"state":"'"$3"'","resources":[{"state":"canceled","serviceCode":503}]}}';;
+esac
+`), 0700))
+	for _, state := range []string{"partial_failed", "failed", "expired"} {
+		j := job{result: result{ID: testID + state, Status: "running"}, Submit: state, Started: time.Now().Unix()}
+		if state == "expired" {
+			j.Started = time.Now().Add(-25 * time.Hour).Unix()
+		}
+		require.NoError(t, s.save(j))
+	}
+	require.NoError(t, s.step())
+	for state, reason := range map[string]string{"partial_failed": "cancelled", "failed": "cancelled", "expired": "submission_unconfirmed"} {
+		j, err := s.read(testID + state)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", j.Status, state)
+		assert.Equal(t, reason, j.Reason, state)
+	}
+}
+
+func TestDraftFailuresBeforeGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		code, status, reason string
+		attempts             int
+	}{
+		{"503", "fallback", "technical_failure", 2},
+		{"40005", "fallback", "technical_failure", 2},
+		{"40006", "fallback", "technical_failure", 2},
+		{"40008", "fallback", "technical_failure", 2},
+		{"40007", "failed", "draft_failed", 1},
+		{"40001", "failed", "draft_failed", 1},
+		{"403", "failed", "draft_failed", 1},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/test-cli"
+			cli := `#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account") echo '{"ok":true,"data":{"userId":17,"availableCredits":"1000"}}';;
+  "node create") echo "$@" >> "$(dirname "$0")/drafts"; echo '{"ok":false,"error":{"code":` + tc.code + `}}'; exit 1;;
+  *) echo unexpected >> "$(dirname "$0")/unexpected"; exit 1;;
+esac
+`
+			require.NoError(t, os.WriteFile(s.binary, []byte(cli), 0700))
+			require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+			require.Equal(t, 200, bridgeRequest(s, "/poll", "", s.key).Code)
+			require.NoError(t, s.step())
+			j, err := s.read(testID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, j.Status)
+			assert.Equal(t, tc.reason, j.Reason)
+			log, err := os.ReadFile(s.dir + "/drafts")
+			require.NoError(t, err)
+			attempts := strings.Split(strings.TrimSpace(string(log)), "\n")
+			require.Len(t, attempts, tc.attempts)
+			assert.Equal(t, attempts[0], attempts[len(attempts)-1])
+			assert.Contains(t, attempts[0], "--update-id")
+			assert.NoFileExists(t, s.dir+"/unexpected")
+		})
+	}
+}
+
+func TestConfirmationOutageDoesNotRunNode(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+echo "$1 $2" >> "$(dirname "$0")/attempts"
+echo '{"ok":false,"error":{"code":40008}}'
+exit 1
+`), 0700))
+	j := job{result: result{ID: testID}, Node: "n", Reserved: 30}
+	s.run(&j)
+	assert.Equal(t, "fallback", j.Status)
+	assert.Equal(t, "technical_failure", j.Reason)
+	assert.Zero(t, j.Reserved)
+	calls, err := os.ReadFile(s.dir + "/attempts")
+	require.NoError(t, err)
+	assert.Equal(t, "node confirm\nnode confirm\n", string(calls))
+}
+
+func TestUploadRetriesPreserveIdentityAndTLSFailureStops(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account")
+    if [ -f "$(dirname "$0")/tls" ]; then
+      echo '{"ok":false,"error":{"code":40007}}'
+      exit 1
+    fi
+    echo '{"ok":true,"data":{"userId":17}}';;
+  "resource upload")
+    echo "$@" >> "$(dirname "$0")/uploads"
+    echo '{"ok":false,"error":{"code":40005}}'
+    exit 1;;
+  *) exit 2;;
+esac
+`), 0700))
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
+	req.Metadata.Content = []material{{Type: "image_url", Role: "reference_image",
+		Image: &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}}}
+	_, reason := s.prepare(testID, req)
+	assert.Equal(t, "technical_failure", reason)
+	require.NoError(t, os.WriteFile(s.dir+"/tls", nil, 0600))
+	_, reason = s.prepare(testID, req)
+	assert.Equal(t, "connection_verification_failed", reason)
+	calls, err := os.ReadFile(s.dir + "/uploads")
+	require.NoError(t, err)
+	attempts := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	require.Len(t, attempts, 2)
+	assert.Contains(t, attempts[0], "--resource-id")
+	assert.Equal(t, attempts[0], attempts[1])
+}
+
+func TestDownloadRequiresCompleteMedia(t *testing.T) {
+	path := t.TempDir() + "/video.mp4"
+	complete := []byte("\x00\x00\x00\x0cftypisom\x00\x00\x00\x0cmoovtest\x00\x00\x08\x08mdat" + strings.Repeat("x", 2048))
+	require.NoError(t, os.WriteFile(path, complete, 0600))
+	assert.True(t, validMP4(path))
+	require.NoError(t, os.Truncate(path, int64(len(complete)-1)))
+	assert.False(t, validMP4(path))
+}

@@ -27,6 +27,8 @@ services:
       ERROR_LOG_ENABLED: "true"
       # 不开 BATCH_UPDATE_ENABLED：它把扣费攒在内存里，退出时不落库，每次重启都会丢账。
       NODE_NAME: cube-relay
+      JIMENG_CLI_TOKEN_ID: ${JIMENG_CLI_TOKEN_ID:-}
+      JIMENG_CLI_URL: http://jimeng-cli:8197
       RELAY_RESPONSE_HEADER_TIMEOUT: "240"
       VOLCENGINE_SPEECH_ACCESS_KEY_ID: ${VOLCENGINE_SPEECH_ACCESS_KEY_ID:-}
       VOLCENGINE_SPEECH_SECRET_ACCESS_KEY: ${VOLCENGINE_SPEECH_SECRET_ACCESS_KEY:-}
@@ -37,6 +39,7 @@ services:
       cube:
         aliases: [relay]
       database:
+      jimeng:
     depends_on:
       redis:
         condition: service_healthy
@@ -51,6 +54,28 @@ services:
       timeout: 5s
       retries: 12
       start_period: 20s
+
+  jimeng-cli:
+    <<: *service
+    profiles: [jimeng]
+    build: ./jimeng
+    image: cube-relay-jimeng:1.6.1
+    pull_policy: never
+    environment:
+      JIMENG_BRIDGE_KEY: ${JIMENG_BRIDGE_KEY:-}
+      JIMENG_OWNER: ${JIMENG_OWNER:-}
+      JIMENG_PROJECT: ${JIMENG_PROJECT:-}
+      JIMENG_SINGLE_CREDITS: ${JIMENG_SINGLE_CREDITS:-}
+      JIMENG_DAILY_CREDITS: ${JIMENG_DAILY_CREDITS:-}
+    volumes:
+      - jimeng_data:/data
+    networks: [jimeng]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=128m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 120s
+    mem_limit: 1g
 
   # 仅备份时启动客户端，数据库运行在 RDS。
   mysql-backup:
@@ -115,6 +140,7 @@ services:
     mem_limit: 64m
 
 networks:
+  jimeng:
   cube:
     external: true
     name: cube-cluster_default
@@ -122,4 +148,5 @@ networks:
     internal: true
 
 volumes:
+  jimeng_data:
   relay_data:

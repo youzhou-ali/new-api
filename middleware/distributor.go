@@ -572,7 +572,7 @@ func getTaskOriginModelName(c *gin.Context) string {
 	}
 
 	userId := c.GetInt("id")
-	if task, exist, err := model.GetByTaskId(userId, taskId); err == nil && exist && task != nil {
+	if task, exist, err := model.GetByTaskId(userId, taskId); err == nil && exist && service.TaskTokenAllowed(task, c.GetInt("token_id")) {
 		return task.Properties.OriginModelName
 	}
 	return ""
