@@ -91,12 +91,12 @@ case "$1 $2" in
    # A transient quote failure before generation is safe to retry.
    if [ ! -f "$(dirname "$0")/quoted" ]; then
      touch "$(dirname "$0")/quoted"
-     echo '{"ok":false,"error":{"code":502}}'
+     echo '{"ok":false,"error":{"code":40006}}'
      exit 1
    fi
    data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}' ;;
  "node confirm") data='{"creditCeiling":30,"creditConfirmationToken":"private"}';;
- "node run") echo run >> "$(dirname "$0")/runs"; exit 1;;
+ "node run") echo run >> "$(dirname "$0")/runs"; echo '{"ok":false,"error":{"code":40008}}'; exit 1;;
  "operation status") data='{"state":"failed","resources":[{"state":"failed","serviceCode":20057}]}';;
  *) exit 2;;
 esac
@@ -164,7 +164,7 @@ func TestModelAndMediaBoundaries(t *testing.T) {
 	req.Seconds = 31
 	_, _, ok = req.spec()
 	assert.False(t, ok)
-	for _, code := range []int{0, 20057, 401, 403, -1, 500, 502, 503, 504} {
+	for _, code := range []int{0, 20057, 401, 403, -1, 500, 502, 503, 504, 40005, 40006, 40007, 40008} {
 		j := job{}
 		j.reject(code)
 		assert.Equal(t, code >= 500 && code <= 504, j.Status == "fallback")
@@ -232,6 +232,20 @@ esac
 	restarted.binary, restarted.owner = s.binary, s.owner
 	s = restarted
 	require.NoError(t, s.step())
+	// A long outage followed by a single unsuccessful poll is not 15
+	// minutes of continuous online observation. The queued job still waits.
+	assert.Equal(t, 503, ready())
+	waiting, err := s.read(testID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", waiting.Status)
+	for _, id := range ids {
+		j, err := s.read(id)
+		require.NoError(t, err)
+		require.Equal(t, "running", j.Status)
+		j.UnconfirmedSince = time.Now().Add(-16 * time.Minute).Unix()
+		require.NoError(t, s.save(j))
+	}
+	require.NoError(t, s.step())
 	assert.Equal(t, 204, ready())
 	queued, err := s.read(testID)
 	require.NoError(t, err)
@@ -252,12 +266,42 @@ esac
 	assert.NoFileExists(t, s.dir+"/unexpected")
 }
 
+func TestResourceCancellationAndAbsoluteDeadline(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$3" in
+  expired) exit 1;;
+  *) echo '{"ok":true,"data":{"state":"'"$3"'","resources":[{"state":"canceled","serviceCode":503}]}}';;
+esac
+`), 0700))
+	for _, state := range []string{"partial_failed", "failed", "expired"} {
+		j := job{result: result{ID: testID + state, Status: "running"}, Submit: state, Started: time.Now().Unix()}
+		if state == "expired" {
+			j.Started = time.Now().Add(-25 * time.Hour).Unix()
+		}
+		require.NoError(t, s.save(j))
+	}
+	require.NoError(t, s.step())
+	for state, reason := range map[string]string{"partial_failed": "cancelled", "failed": "cancelled", "expired": "submission_unconfirmed"} {
+		j, err := s.read(testID + state)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", j.Status, state)
+		assert.Equal(t, reason, j.Reason, state)
+	}
+}
+
 func TestDraftFailuresBeforeGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		code, status, reason string
 		attempts             int
 	}{
 		{"503", "fallback", "technical_failure", 2},
+		{"40005", "fallback", "technical_failure", 2},
+		{"40006", "fallback", "technical_failure", 2},
+		{"40008", "fallback", "technical_failure", 2},
+		{"40007", "failed", "draft_failed", 1},
 		{"40001", "failed", "draft_failed", 1},
 		{"403", "failed", "draft_failed", 1},
 	} {
@@ -297,7 +341,7 @@ func TestConfirmationOutageDoesNotRunNode(t *testing.T) {
 	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
 shift 3
 echo "$1 $2" >> "$(dirname "$0")/attempts"
-echo '{"ok":false,"error":{"code":504}}'
+echo '{"ok":false,"error":{"code":40008}}'
 exit 1
 `), 0700))
 	j := job{result: result{ID: testID}, Node: "n", Reserved: 30}
@@ -308,6 +352,43 @@ exit 1
 	calls, err := os.ReadFile(s.dir + "/attempts")
 	require.NoError(t, err)
 	assert.Equal(t, "node confirm\nnode confirm\n", string(calls))
+}
+
+func TestUploadRetriesPreserveIdentityAndTLSFailureStops(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account")
+    if [ -f "$(dirname "$0")/tls" ]; then
+      echo '{"ok":false,"error":{"code":40007}}'
+      exit 1
+    fi
+    echo '{"ok":true,"data":{"userId":17}}';;
+  "resource upload")
+    echo "$@" >> "$(dirname "$0")/uploads"
+    echo '{"ok":false,"error":{"code":40005}}'
+    exit 1;;
+  *) exit 2;;
+esac
+`), 0700))
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
+	req.Metadata.Content = []material{{Type: "image_url", Role: "reference_image",
+		Image: &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}}}
+	_, reason := s.prepare(testID, req)
+	assert.Equal(t, "technical_failure", reason)
+	require.NoError(t, os.WriteFile(s.dir+"/tls", nil, 0600))
+	_, reason = s.prepare(testID, req)
+	assert.Equal(t, "connection_verification_failed", reason)
+	calls, err := os.ReadFile(s.dir + "/uploads")
+	require.NoError(t, err)
+	attempts := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	require.Len(t, attempts, 2)
+	assert.Contains(t, attempts[0], "--resource-id")
+	assert.Equal(t, attempts[0], attempts[1])
 }
 
 func TestDownloadRequiresCompleteMedia(t *testing.T) {

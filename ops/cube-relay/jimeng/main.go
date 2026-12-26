@@ -36,6 +36,7 @@ type server struct {
 	mu                               sync.Mutex
 	wake                             chan struct{}
 	single, daily                    int64
+	firstScan                        bool
 	blocked                          atomic.Bool
 }
 
@@ -317,7 +318,7 @@ func newServer(ctx context.Context, dir, key string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &server{ctx: ctx, dir: dir, key: key, seal: aead, wake: make(chan struct{}, 1)}, nil
+	return &server{ctx: ctx, dir: dir, key: key, seal: aead, wake: make(chan struct{}, 1), firstScan: true}, nil
 }
 
 func (s *server) jobs() ([]job, error) {
@@ -410,6 +411,11 @@ func (s *server) step() error {
 		}
 		if j.Status == "running" {
 			before := j
+			if s.firstScan {
+				// Downtime is not a failed observation. Keep Started intact
+				// so restarting cannot extend the absolute 24-hour deadline.
+				j.UnconfirmedSince = 0
+			}
 			s.poll(&j)
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()
@@ -438,6 +444,7 @@ func (s *server) step() error {
 			next = &j
 		}
 	}
+	s.firstScan = false
 	s.blocked.Store(stalled >= 2)
 	if next != nil && running < 2 {
 		s.start(next, remaining)

@@ -88,18 +88,25 @@ func technicalFailure(code int) bool {
 	return code == 500 || code == 502 || code == 503 || code == 504
 }
 
+// Canvas CLI 1.6.1 reports DNS, connection and request timeout errors as
+// 40005, 40006 and 40008. They say nothing about acceptance after node run.
+// In particular, never treat TLS verification failure (40007) as transient.
+func retryablePreflight(code int) bool {
+	return technicalFailure(code) || code == cliTimeout || code == 40005 || code == 40006 || code == 40008
+}
+
 // Only steps that cannot generate media may retry. Uploads and draft writes
 // reuse the same operation IDs. Unknown and business errors fail closed.
 func (s *server) preflight(args ...string) (receipt, int) {
 	r, code := s.call(args...)
-	if s.ctx.Err() == nil && (technicalFailure(code) || code == cliTimeout) {
+	if s.ctx.Err() == nil && retryablePreflight(code) {
 		return s.call(args...)
 	}
 	return r, code
 }
 
 func preflightFailure(code int, reason string) string {
-	if technicalFailure(code) || code == cliTimeout {
+	if retryablePreflight(code) {
 		return "technical_failure"
 	}
 	return reason
@@ -113,6 +120,9 @@ func (s *server) prepare(id string, r request) (receipt, string) {
 		return receipt{}, "invalid_request"
 	}
 	account, code := s.preflight("auth", "account")
+	if code == 40007 {
+		return receipt{}, "connection_verification_failed"
+	}
 	if code != 0 || account.UserID == "" {
 		return receipt{}, "login_unavailable"
 	}
@@ -205,7 +215,7 @@ func (s *server) run(j *job) {
 	approval, c := s.preflight("node", "confirm", "--project-id", s.project, "--node-id", j.Node, "--credit-ceiling", strconv.FormatInt(j.Reserved, 10))
 	if c != 0 || approval.CreditCeiling == nil || *approval.CreditCeiling != j.Reserved || approval.CreditConfirmationToken == "" {
 		j.Reserved = 0
-		if technicalFailure(c) || c == cliTimeout {
+		if retryablePreflight(c) {
 			j.finish("fallback", "technical_failure")
 		} else {
 			j.finish("failed", "confirmation_failed")
@@ -266,6 +276,10 @@ func (s *server) poll(j *job) {
 		return
 	}
 	res := r.Resources[0]
+	if res.State == "canceled" || res.State == "cancelled" {
+		j.finish("failed", "cancelled")
+		return
+	}
 	if res.State == "failed" || r.State == "failed" {
 		if res.ResourceID != "" {
 			info, code := s.call("resource", "get", "--resource-id", res.ResourceID, "--project-id", s.project)

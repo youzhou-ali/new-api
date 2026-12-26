@@ -24,7 +24,7 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 个人视频在 `/v1/responses` 和产物列表中返回需要原 Token 的下载链接。客户端用原来的 Bearer 请求头下载，不要给链接附加凭据。匿名签名和后台管理员预览均不能代替原 Token。其他渠道的非个人任务仍可使用原签名链接。
 
-两个并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
+两个并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。重启后重新观察 15 分钟，24 小时上限仍按原始开始时间计算。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
 
 安全检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和 [REST API](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)。回归覆盖跨 Token 访问、过期授权、重放、请求篡改、私网地址和下载中断。Linux 登录持久化及真实官方扣费仍需在授权环境验收。
 
