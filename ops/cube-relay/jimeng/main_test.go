@@ -256,14 +256,15 @@ echo '{"ok":true,"data":'"$data"'}'
 	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
 	src := &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}
 	req.Metadata.Content = []material{{Type: "image_url", Role: "reference_image", Image: src}}
-	_, _, valid = req.spec()
-	assert.False(t, valid)
+	j := job{result: result{ID: testID}}
+	_, reason := s.prepare(&j, req)
+	assert.Equal(t, "frame_ratio_unsupported", reason)
+	assert.NoFileExists(t, s.dir+"/draft")
 	req.Metadata.Content[0].Role = "first_frame"
 	_, _, valid = req.spec()
 	require.True(t, valid)
 	req.Metadata.Content = append(req.Metadata.Content, material{Type: "image_url", Role: "last_frame", Image: src})
-	j := job{result: result{ID: testID}}
-	_, reason := s.prepare(&j, req)
+	_, reason = s.prepare(&j, req)
 	require.Empty(t, reason)
 	args, err := os.ReadFile(s.dir + "/draft")
 	require.NoError(t, err)
@@ -272,6 +273,107 @@ echo '{"ok":true,"data":'"$data"'}'
 	req.Metadata.Ratio = "16:9"
 	_, reason = s.prepare(&j, req)
 	assert.Equal(t, "frame_ratio_unsupported", reason)
+}
+
+func TestAdaptivePromptRatio(t *testing.T) {
+	for _, tc := range []struct {
+		prompt, ratio string
+		ok            bool
+	}{
+		{"竖屏 9：16，蓝色小车", "9:16", true},
+		{"生成一条 9:16 的竖屏视频", "9:16", true},
+		{"输出画幅设为 3 : 4。", "3:4", true},
+		{"21:9 cinematic shot --ar 21:9", "21:9", true},
+		{"aspect ratio: 4:3", "4:3", true},
+		{"方形视频，1:1", "1:1", true},
+		{"海边日落", "", true},
+		{"横屏 16:9，转为 9:16", "", false},
+		{"比例 2:1", "", false},
+		{"画幅 1:1.5", "", false},
+		{"车站的时钟显示 9:16", "", false},
+		{"比分是 1:1", "", false},
+		{"不要输出 16:9，保持参考图构图。", "", false},
+		{"9:16:30", "", false},
+	} {
+		t.Run(tc.prompt, func(t *testing.T) {
+			got, ok := promptRatio(tc.prompt)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.ratio, got)
+		})
+	}
+}
+
+func TestAdaptiveGeneration(t *testing.T) {
+	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
+	ref := material{Type: "image_url", Role: "reference_image", Image: &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}}
+	clip := inlineVideo("mp42")
+	for _, tc := range []struct {
+		name, prompt, ratio, want string
+		refs                      []material
+	}{
+		{"explicit prompt", "竖屏 9:16，汽车行驶", "adaptive", "9:16", nil},
+		{"matching image and video", "汽车行驶", "", "9:16", []material{ref, clip}},
+		{"conflicting images", "汽车行驶", "adaptive", "", []material{ref, ref}},
+		{"direction conflict", "横屏视频", "adaptive", "", []material{ref}},
+		{"conflicting prompt", "画幅 9:16，画幅 16:9", "", "", nil},
+		{"explicit prompt overrides reference", "输出 9:16", "", "9:16", []material{ref, ref}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := bridgeForTest(t)
+			s.binary = s.dir + "/test-cli"
+			require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account") data='{"userId":17,"availableCredits":"1000"}';;
+  "resource upload")
+    case "$*" in */0.png*) id=a;; */1.png*) id=b;; */1.mp4*) id=v;; *) exit 2;; esac
+    data='{"resourceId":"'$id'"}';;
+  "resource get")
+    case "$*" in
+      *"--resource-id a "*) data='{"image":{"width":720,"height":1280}}';;
+      *"--resource-id b "*) data='{"image":{"width":1280,"height":720}}';;
+      *"--resource-id v "*) data='{"video":{"width":480,"height":854}}';;
+      *) exit 2;;
+    esac;;
+  "node create")
+    echo "$@" > "$(dirname "$0")/draft"
+    case "$*" in
+      *"--mode t2v"*) mode=t2v; refs='[]';;
+      *"--ref res:v"*) mode=m2v; refs='[{"id":"a"},{"id":"v"}]';;
+      *) mode=m2v; refs='[{"id":"a"},{"id":"b"}]';;
+    esac
+    data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"'$mode'","durationSeconds":5,"resolution":"720p","ratio":"9:16","outputCount":1,"references":'$refs'}}}';;
+  "node quote") data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}';;
+  *) exit 2;;
+esac
+echo '{"ok":true,"data":'"$data"'}'
+`), 0700))
+			req := request{Model: model20, Prompt: tc.prompt, Size: "720p", Seconds: 5}
+			req.Metadata.Ratio, req.Metadata.Content = tc.ratio, tc.refs
+			if tc.want == "" {
+				body, err := json.Marshal(req)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusAccepted, bridgeRequest(s, "", string(body), s.key).Code)
+				require.Equal(t, http.StatusOK, bridgeRequest(s, "/poll", "", s.key).Code)
+				require.NoError(t, s.step())
+				j, err := s.read(testID)
+				require.NoError(t, err)
+				assert.Equal(t, "fallback", j.Status)
+				assert.Equal(t, "frame_ratio_unsupported", j.Reason)
+				assert.Zero(t, j.Reserved)
+				assert.NoFileExists(t, s.dir+"/draft")
+				assert.Equal(t, body, bridgeRequest(s, "/claim", "", s.key).Body.Bytes())
+				assert.Equal(t, http.StatusConflict, bridgeRequest(s, "/claim", "", s.key).Code)
+				return
+			}
+			_, reason := s.prepare(&job{result: result{ID: testID}}, req)
+			require.Empty(t, reason)
+			args, err := os.ReadFile(s.dir + "/draft")
+			require.NoError(t, err)
+			assert.Contains(t, string(args), "--ratio "+tc.want)
+			assert.NotContains(t, string(args), "--ratio adaptive")
+		})
+	}
 }
 
 func TestExplicitReferenceMode(t *testing.T) {

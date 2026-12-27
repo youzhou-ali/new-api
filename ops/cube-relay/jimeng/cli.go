@@ -148,9 +148,6 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 		"--node-id", "node_" + string(nodeID), "--update-id", newUUID(),
 		"--model", model, "--duration", strconv.Itoa(r.Seconds), "--resolution", resolution,
 		"--prompt=" + strings.ReplaceAll(r.Prompt, "{{", `\{{`)}
-	if ratio != "" {
-		args = append(args, "--ratio", ratio)
-	}
 	// Check every reference before allowing a paid replay. An unsupported
 	// first item must not hide a later denied URL or malformed download.
 	paths := make([]string, len(r.Metadata.Content))
@@ -175,6 +172,16 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 	if officialOnly {
 		return receipt{}, "reference_unsupported"
 	}
+	// Only first_last_frame follows the input automatically. For t2v and
+	// m2v, omitting --ratio silently produces a 16:9 video.
+	infer := ratio == "" && mode != "first_last_frame"
+	if infer {
+		ratio, ok = promptRatio(r.Prompt)
+		if !ok || (ratio == "" && mode == "t2v") {
+			return receipt{}, "frame_ratio_unsupported"
+		}
+	}
+	checkReferences := infer && ratio == ""
 	if j.Mute || j.LastFrameMIME != "" {
 		if _, err := exec.LookPath("ffmpeg"); err != nil {
 			if !j.Mute {
@@ -191,22 +198,34 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 		if c != 0 || up.ResourceID == "" {
 			return receipt{}, preflightFailure(c, "upload_failed")
 		}
-		// Canvas follows the first frame even when its draft reports the
-		// requested ratio. Never silently turn a portrait request into landscape.
-		if m.Role == "first_frame" && ratio != "" {
+		// Fixed first frames must match. Without a prompt ratio, all visual
+		// references must independently identify the same supported preset.
+		if (m.Role == "first_frame" && ratio != "") || (checkReferences && kind != "audio") {
 			src, code := s.preflight("resource", "get", "--resource-id", up.ResourceID, "--project-id", s.project)
-			if code != 0 || src.Image.Width < 1 || src.Image.Height < 1 {
+			if code != 0 {
 				return receipt{}, preflightFailure(code, "invalid_media")
 			}
-			w, h, _ := strings.Cut(ratio, ":")
-			rw, _ := strconv.Atoi(w)
-			rh, _ := strconv.Atoi(h)
-			if math.Abs(float64(src.Image.Width*rh)/float64(src.Image.Height*rw)-1) > 0.02 {
+			width, height := src.Image.Width, src.Image.Height
+			if kind == "video" {
+				width, height = src.Video.Width, src.Video.Height
+			}
+			if m.Role == "first_frame" && (width < 1 || height < 1) {
+				return receipt{}, "invalid_media"
+			}
+			match := mediaRatio(width, height)
+			if match == "" || (ratio != "" && ratio != match) {
 				return receipt{}, "frame_ratio_unsupported"
 			}
+			ratio = match
 		}
 		ids = append(ids, up.ResourceID)
 		args = append(args, "--ref", "res:"+up.ResourceID)
+	}
+	if infer && (ratio == "" || !matchesOrientation(r.Prompt, ratio)) {
+		return receipt{}, "frame_ratio_unsupported"
+	}
+	if ratio != "" {
+		args = append(args, "--ratio", ratio)
 	}
 	draft, c := s.preflight(args...)
 	if c != 0 || draft.Node.NodeID == "" {

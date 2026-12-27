@@ -956,13 +956,12 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	signature, err := service.IssueTaskArtifactAccess(direct, "video")
 	require.NoError(t, err)
 	send("sibling", content+"?access="+signature, "", 404)
-	// The official API leaves an omitted ratio to the model. In particular
-	// text and reference requests must not become fixed landscape requests.
+	// Without a hint or a visual input there is nothing to check at the bridge.
 	for _, name := range []string{seed20, seed25} {
 		body := strings.Replace(text, seed20, name, 1)
-		submit("owner", strings.Replace(body, `"ratio":"9:16"`, `"content":[{"type":"image_url","role":"reference_image","image_url":{"url":"https://cdn.example.org/portrait.png"}}]`, 1))
+		submit("owner", strings.Replace(body, `"ratio":"9:16"`, "", 1))
 		assert.NotContains(t, officialBody, `"ratio"`)
-		assert.Contains(t, officialBody, "portrait.png")
+		assert.Contains(t, officialBody, name)
 	}
 	assert.Equal(t, 5, official)
 	assert.Equal(t, 2, staged)
@@ -1163,6 +1162,9 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const frameMetadata = `{"ratio":"adaptive","generate_audio":false,"content":[` + lastFrame + `]}`
 	const stagedFrames = `{"ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `]}`
 	const wanReference = `{"reference_task_type":"reference","ratio":"9:16","generate_audio":false,"content":[` + image + `,` + clip + `]}`
+	const adaptiveReference = `{"reference_task_type":"reference","ratio":"adaptive","content":[` + image + `,` + clip + `]}`
+	const unframedReference = `{"omni_reference_task_type":"reference","content":[` + image + `]}`
+	fallbackReason = "frame_ratio_unsupported"
 	for _, tc := range []struct{ model, first, metadata, stagedMetadata, upstream string }{
 		{flash, "a", frameMetadata, stagedFrames,
 			`{"model":"` + flash + `","duration":10,"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `,{"type":"text","text":"drive"}]}`},
@@ -1170,6 +1172,10 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","audio":false}}`},
 		{"happywan", "", wanReference, wanReference,
 			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"9:16","reference_task_type":"reference","audio":false}}`},
+		{"happywan", "", adaptiveReference, adaptiveReference,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","reference_task_type":"reference"}}`},
+		{flash, "", unframedReference, unframedReference,
+			`{"model":"` + flash + `","duration":10,"resolution":"720p","omni_reference_task_type":"reference","content":[` + image + `,{"type":"text","text":"drive"}]}`},
 	} {
 		startStaged, startOfficial = staged, official
 		submitForm(map[string]string{"model": tc.model, "prompt": "drive", "size": "720p", "seconds": "10", "metadata_json": tc.metadata}, tc.first)

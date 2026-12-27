@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,8 +108,59 @@ type request struct {
 	} `json:"metadata"`
 }
 
-// The CLI follows the first frame when --ratio is omitted. Keep the
-// original metadata unchanged for a possible official replay.
+var videoRatios = []string{"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}
+
+// Encoded dimensions can be rounded to codec block boundaries. Don't snap a
+// custom crop to the nearest preset outside the existing 2% frame tolerance.
+func mediaRatio(width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	for _, ratio := range videoRatios {
+		w, h, _ := strings.Cut(ratio, ":")
+		rw, _ := strconv.Atoi(w)
+		rh, _ := strconv.Atoi(h)
+		if math.Abs(float64(width)*float64(rh)/(float64(height)*float64(rw))-1) <= 0.02 {
+			return ratio
+		}
+	}
+	return ""
+}
+
+var numericRatio = regexp.MustCompile(`([0-9]+)[ \t]*[:：][ \t]*([0-9]+)`)
+var ratioLabel = regexp.MustCompile(`(?i)(?:^|[，。；,;、（(\n]|(?:画幅|宽高比|纵横比|长宽比|比例|竖屏|横屏|竖版|横版|输出|--ar|\bratio|\bportrait|\blandscape)[ \t]*(?:为|是|设为|[:：=])?)[ \t]*$`)
+var ratioEnd = regexp.MustCompile(`^(?:$|[\s，。；,;、）)]|\.(?:$|\s))`)
+var ratioSuffix = regexp.MustCompile(`^[ \t]*的?[ \t]*(?:竖屏|横屏|竖版|横版|画幅|宽高比|视频|构图)`)
+var negativeRatio = regexp.MustCompile(`(?i)(?:不要|避免|禁止|取消|不使用|\bnot\b|\bavoid\b)[^，。；,;\n]{0,16}$`)
+
+// A missing hint allows inference from visual references. A conflicting or
+// ambiguous hint must defer to the official model, even if images are present.
+func promptRatio(prompt string) (string, bool) {
+	ratio := ""
+	start := 0
+	for _, m := range numericRatio.FindAllStringSubmatchIndex(prompt, -1) {
+		value := prompt[m[2]:m[3]] + ":" + prompt[m[4]:m[5]]
+		before, after := prompt[start:m[0]], prompt[m[1]:]
+		labeled := ratioLabel.MatchString(before) && ratioEnd.MatchString(after) || ratioSuffix.MatchString(after)
+		if !labeled || negativeRatio.MatchString(before) || !slices.Contains(videoRatios, value) || (ratio != "" && value != ratio) {
+			return "", false
+		}
+		ratio = value
+		start = m[1]
+	}
+	return ratio, true
+}
+
+var portraitHint = regexp.MustCompile(`(?i)竖屏|竖版|\bportrait\b|\bvertical\b`)
+var landscapeHint = regexp.MustCompile(`(?i)横屏|横版|\blandscape\b|\bhorizontal\b`)
+
+// Orientation by itself cannot distinguish e.g. 9:16 from 3:4.
+func matchesOrientation(prompt, ratio string) bool {
+	return (!portraitHint.MatchString(prompt) || ratio == "9:16" || ratio == "3:4") &&
+		(!landscapeHint.MatchString(prompt) || ratio == "16:9" || ratio == "4:3" || ratio == "21:9")
+}
+
+// Keep the original metadata unchanged for a possible official replay.
 func (r *request) fixedRatio() string {
 	if r.Metadata.Ratio == "adaptive" {
 		return ""
@@ -131,16 +185,13 @@ func (r *request) spec() (model, mode string, ok bool) {
 		return
 	}
 	ratio := r.fixedRatio()
-	if ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
-		return
-	}
 	if r.Metadata.Watermark || r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
-		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, ratio) ||
+		(ratio != "" && !slices.Contains(videoRatios, ratio)) ||
 		len(refs) > profile.total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > profile.prompt {
 		return
 	}
 	if len(refs) == 0 {
-		return model, "t2v", true
+		return model, "t2v", ratio != "" || numericRatio.MatchString(r.Prompt)
 	}
 	var frames, images, videos, audio int
 	for i, m := range refs {

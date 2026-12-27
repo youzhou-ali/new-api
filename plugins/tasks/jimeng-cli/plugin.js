@@ -29,7 +29,7 @@ export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.3.3",
+  version: "1.3.4",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
   description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
@@ -158,10 +158,11 @@ function decodeRequest(ctx) {
     }
     refs.push(item);
   }
-  // Canvas can follow a first frame. Keep explicit adaptive on the original
-  // request for an official replay, even though the CLI needs no ratio flag.
-  if (ratio === undefined || ratio === "adaptive") check(refs[0]?.role === "first_frame");
-  else check(RATIOS.includes(ratio));
+  // The bridge checks prompt context and actual visual dimensions before
+  // quoting. Keep the original ratio (including omission) for paid replays.
+  if (ratio === undefined || ratio === "adaptive") {
+    check(refs[0]?.role === "first_frame" || counts.image_url || counts.video_url || /\d[ \t]*[:：][ \t]*\d/.test(req.prompt));
+  } else check(RATIOS.includes(ratio));
   check(refs.length <= profile.total && counts.image_url <= profile.images &&
     counts.audio_url <= profile.audio && counts.video_url <= profile.videos);
   check(profile.audioOnly || !counts.audio_url || counts.video_url || counts.image_url);
