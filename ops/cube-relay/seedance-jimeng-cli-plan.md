@@ -57,11 +57,13 @@
 
 ## 分流规则
 
-Seedance 2.5、2.5 Flash、2.6 和 2.6 Flash 的 `omni_reference_task_type=reference` 在有参考素材、固定画幅和明确时长时使用即梦 `m2v`。支持 JSON 和 Cube 的 multipart `metadata_json`。同模型回退时保留任务类型和素材顺序。文生视频和首尾帧不适用这个选项。
+Seedance 2.5、2.5 Flash、2.6 和 2.6 Flash 用 `omni_reference_task_type=reference`，HappyWan 用 `reference_task_type=reference`。有参考素材、固定画幅和明确时长时使用即梦 `m2v`。HappyWan 至少需要一张参考图或一段 HTTPS 参考视频，可搭配音频。支持 JSON 和 Cube 的 multipart `metadata_json`。同模型回退时保留任务类型和素材顺序。文生视频和首尾帧不适用 `reference`，HappyWan 首帧和首尾帧可省略任务类型或传 `auto`。
 
-用 Cube 客户端连接本地中转实测，四款模型均通过即梦生成 4 秒、720p 竖屏视频，重复下载内容一致，中转记账为 0。2.6 Flash 还验证了 8 秒单图和 4 秒图像加视频的组合。
+用 Cube 客户端连接本地中转实测，上述四款 Seedance 均通过即梦生成 4 秒、720p 竖屏视频，重复下载内容一致，中转记账为 0。2.6 Flash 还验证了 8 秒单图和 4 秒图像加视频的组合。
 
-显式 `edit` 和 `extend` 直接走同模型方舟渠道，保留[方舟的任务类型和自适应画幅约束](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)。CLI 1.6.1 的 `node video-edit` 实测选用 Seedance 2.5，不能指定 2.6 Flash。4 秒原片编辑后视频流约 3.68 秒。此版 CLI 没有公开的原生续写命令。普通 `m2v` 把 `adaptive` 改为 16:9，省略时长时使用 5 秒。手工指定 9:16 和 4 秒后，2.6 Flash 能按提示编辑或续写，但画面位置有偏移，不能用它代替原片编辑或延长。
+2026-12-27 用同一链路验证 HappyWan 的 720p 静音请求。1054×878 的单首帧和首尾帧使用 `adaptive`，分别生成 4 秒和 10 秒，均输出 1050×876。显式参考图使用 9:16，输出 720×1280、4 秒，JPEG 尾帧与最后一个显示帧一致。三条重复下载一致，中转均记 0，共用 180 即梦积分。另对照了 7,560 组显式参考请求的百炼回退参数，未向百炼发单。
+
+显式 `edit` 和 `extend` 直接走同模型官方渠道，Seedance 走[方舟](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)，HappyWan 走百炼。CLI 1.6.1 的 `node video-edit` 实测选用 Seedance 2.5，不能指定 2.6 Flash。4 秒原片编辑后视频流约 3.68 秒。此版 CLI 没有公开的原生续写命令。普通 `m2v` 把 `adaptive` 改为 16:9，省略时长时使用 5 秒。手工指定 9:16 和 4 秒后，2.6 Flash 能按提示编辑或续写，但画面位置有偏移，不能用它代替原片编辑或延长。
 
 8 个视频模型均接受 `generate_audio=false`。其他参数符合条件时，优先用即梦生成，桥接通过 FFmpeg 复制视频流并移除音轨后再提供下载。即梦画布保留原片。静音只保证中转交付的视频没有音轨，口型和节奏可能与生成阶段禁用音频有差异。传 `true` 或省略时保留原片。符合回退条件时向同模型官方渠道传递原来的音频设置。
 

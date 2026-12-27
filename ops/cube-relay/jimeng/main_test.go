@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -274,20 +275,29 @@ echo '{"ok":true,"data":'"$data"'}'
 }
 
 func TestExplicitReferenceMode(t *testing.T) {
-	const body = `{"model":"doubao-seedance-2-6-flash-261215","prompt":"water","size":"720p","seconds":8,"metadata":{"ratio":"9:16","omni_reference_task_type":"reference","content":[{"role":"reference_image","type":"image_url","image_url":{"url":"https://cdn.example.org/image.png"}}]}}`
-	s := bridgeForTest(t)
-	for _, invalid := range []string{
-		strings.Replace(body, `"reference"`, `"edit"`, 1),
-		strings.Replace(body, `"reference"`, `"extend"`, 1),
-		strings.Replace(body, "reference_image", "first_frame", 1),
-		strings.Replace(body, "doubao-seedance-2-6-flash-261215", model20, 1),
+	const flash = "doubao-seedance-2-6-flash-261215"
+	for _, tc := range []struct{ model, field, other string }{
+		{flash, "omni_reference_task_type", happyWan},
+		{happyWan, "reference_task_type", flash},
 	} {
-		assert.Equal(t, http.StatusBadRequest, bridgeRequest(s, "", invalid, s.key).Code)
+		t.Run(tc.model, func(t *testing.T) {
+			s := bridgeForTest(t)
+			body := fmt.Sprintf(`{"model":%q,"prompt":"water","size":"720p","seconds":8,"metadata":{"ratio":"9:16",%q:"reference","content":[{"role":"reference_image","type":"image_url","image_url":{"url":"https://cdn.example.org/image.png"}}]}}`, tc.model, tc.field)
+			for _, invalid := range []string{
+				strings.Replace(body, `"reference"`, `"edit"`, 1),
+				strings.Replace(body, `"reference"`, `"extend"`, 1),
+				strings.Replace(body, "reference_image", "first_frame", 1),
+				strings.Replace(body, tc.model, model20, 1),
+				strings.Replace(body, tc.model, tc.other, 1),
+			} {
+				assert.Equal(t, http.StatusBadRequest, bridgeRequest(s, "", invalid, s.key).Code)
+			}
+			require.Equal(t, http.StatusAccepted, bridgeRequest(s, "", body, s.key).Code)
+			saved, err := s.payload(testID)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(saved))
+		})
 	}
-	require.Equal(t, http.StatusAccepted, bridgeRequest(s, "", body, s.key).Code)
-	saved, err := s.payload(testID)
-	require.NoError(t, err)
-	assert.JSONEq(t, body, string(saved))
 }
 
 func TestReferenceVideoFormats(t *testing.T) {

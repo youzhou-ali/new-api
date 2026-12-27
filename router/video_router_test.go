@@ -1115,6 +1115,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	for _, request := range []string{
 		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9","generate_audio":false}}`,
 		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/frame.png"}}]}}`,
+		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"reference_task_type":"extend","ratio":"adaptive","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
 		`{"model":"happywan","prompt":"water","metadata":{"reference_task_type":"edit","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
 	} {
 		id := submit("owner", request)
@@ -1159,17 +1160,28 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	// A paid retry must preserve the adaptive ratio, both frames and silence.
 	const firstFrame = `{"type":"image_url","role":"first_frame","image_url":{"url":"data:image/png;base64,YQ=="}}`
 	const lastFrame = `{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}`
-	startStaged, startOfficial = staged, official
-	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "10",
-		"metadata_json": `{"ratio":"adaptive","generate_audio":false,"content":[` + lastFrame + `]}`}, "a")
-	require.Equal(t, startStaged+1, staged)
-	require.Equal(t, startOfficial, official)
-	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":10,"size":"720p","metadata":{"ratio":"adaptive","generate_audio":false,"content":[`+firstFrame+`,`+lastFrame+`]}}`, originalBody)
-	for range 3 {
-		service.RunTaskPollingOnce(t.Context(), nil)
+	const frameMetadata = `{"ratio":"adaptive","generate_audio":false,"content":[` + lastFrame + `]}`
+	const stagedFrames = `{"ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `]}`
+	const wanReference = `{"reference_task_type":"reference","ratio":"9:16","generate_audio":false,"content":[` + image + `,` + clip + `]}`
+	for _, tc := range []struct{ model, first, metadata, stagedMetadata, upstream string }{
+		{flash, "a", frameMetadata, stagedFrames,
+			`{"model":"` + flash + `","duration":10,"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `,{"type":"text","text":"drive"}]}`},
+		{"happywan", "a", frameMetadata, stagedFrames,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","audio":false}}`},
+		{"happywan", "", wanReference, wanReference,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"9:16","reference_task_type":"reference","audio":false}}`},
+	} {
+		startStaged, startOfficial = staged, official
+		submitForm(map[string]string{"model": tc.model, "prompt": "drive", "size": "720p", "seconds": "10", "metadata_json": tc.metadata}, tc.first)
+		require.Equal(t, startStaged+1, staged)
+		require.Equal(t, startOfficial, official)
+		assert.JSONEq(t, `{"model":"`+tc.model+`","prompt":"drive","seconds":10,"size":"720p","metadata":`+tc.stagedMetadata+`}`, originalBody)
+		for range 3 {
+			service.RunTaskPollingOnce(t.Context(), nil)
+		}
+		assert.Equal(t, startOfficial+1, official)
+		assert.JSONEq(t, tc.upstream, officialBody)
 	}
-	assert.Equal(t, startOfficial+1, official)
-	assert.JSONEq(t, `{"model":"`+flash+`","duration":10,"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[`+firstFrame+`,`+lastFrame+`,{"type":"text","text":"drive"}]}`, officialBody)
 
 	beforeExpiry := official
 	expired := submit("owner", text)

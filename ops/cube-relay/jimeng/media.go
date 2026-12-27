@@ -95,6 +95,7 @@ type request struct {
 	Seconds  int    `json:"seconds"`
 	Size     string `json:"size"`
 	Metadata struct {
+		ReferenceTaskType     *string    `json:"reference_task_type,omitempty"`
 		OmniReferenceTaskType *string    `json:"omni_reference_task_type,omitempty"`
 		Ratio                 string     `json:"ratio"`
 		Audio                 *bool      `json:"generate_audio,omitempty"`
@@ -120,8 +121,13 @@ func (r *request) spec() (model, mode string, ok bool) {
 	}
 	model = profile.model
 	refs := r.Metadata.Content
+	hasReferences := len(refs) > 0 && refs[0].Role != "first_frame"
+	if task := r.Metadata.ReferenceTaskType; task != nil &&
+		(r.Model != happyWan || *task != "reference" || !hasReferences) {
+		return
+	}
 	if task := r.Metadata.OmniReferenceTaskType; task != nil &&
-		(!profile.omniReference || *task != "reference" || len(refs) == 0 || refs[0].Role == "first_frame") {
+		(!profile.omniReference || *task != "reference" || !hasReferences) {
 		return
 	}
 	ratio := r.fixedRatio()

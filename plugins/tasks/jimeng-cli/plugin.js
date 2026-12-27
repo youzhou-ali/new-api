@@ -29,7 +29,7 @@ export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.3.2",
+  version: "1.3.3",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
   description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
@@ -95,8 +95,6 @@ function decodeRequest(ctx) {
   const seed = param("seed");
   check(seed === undefined || seed === -1 || (form && req.seed === "-1"));
   check(!boolean("draft"));
-  const taskType = param("reference_task_type");
-  check(taskType === undefined || (ctx.model === "happywan" && taskType === "auto"));
   const watermark = boolean("watermark");
   check(!watermark);
   const lastFrame = boolean("return_last_frame");
@@ -168,11 +166,17 @@ function decodeRequest(ctx) {
     counts.audio_url <= profile.audio && counts.video_url <= profile.videos);
   check(profile.audioOnly || !counts.audio_url || counts.video_url || counts.image_url);
   const metadata = {};
-  // Only ordinary multimodal references map to m2v. Keep Ark's explicit
-  // task type on the sealed request so a paid replay cannot infer another mode.
+  // Only ordinary references map to m2v. Preserve each provider's explicit
+  // selector so a paid replay cannot infer a different mode.
+  const hasReferences = refs.length > 0 && refs[0].role !== "first_frame";
+  const taskType = param("reference_task_type");
+  if (taskType !== undefined) {
+    check(ctx.model === "happywan" && (taskType === "auto" || (taskType === "reference" && hasReferences)));
+    if (taskType === "reference") metadata.reference_task_type = taskType;
+  }
   const omni = param("omni_reference_task_type");
   if (omni !== undefined) {
-    check(profile.omniReference && omni === "reference" && refs.length && refs[0].role !== "first_frame");
+    check(profile.omniReference && omni === "reference" && hasReferences);
     metadata.omni_reference_task_type = omni;
   }
   if (ratio) metadata.ratio = ratio;

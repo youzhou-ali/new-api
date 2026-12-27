@@ -60,7 +60,7 @@ services:
     <<: *service
     profiles: [jimeng]
     build: ./jimeng
-    image: cube-relay-jimeng:1.6.1-r6
+    image: cube-relay-jimeng:1.6.1-r7
     pull_policy: never
     environment:
       JIMENG_BRIDGE_KEY: ${JIMENG_BRIDGE_KEY:-}

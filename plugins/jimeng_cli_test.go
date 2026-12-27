@@ -19,6 +19,7 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 	const flash = "doubao-seedance-2-6-flash-261215"
 	const video = `[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]`
 	const reference = `"omni_reference_task_type":"reference","ratio":"9:16","content":` + video
+	const wanReference = `"reference_task_type":"reference","ratio":"9:16","content":` + video
 	const first = `{"type":"image_url","role":"first_frame","image_url":{"url":"https://cdn.example.org/start.png"}}`
 	const last = `{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/end.png"}}`
 	for _, tc := range []struct {
@@ -32,6 +33,19 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 			`{"size":"4k","metadata":{"ratio":"1:1"}}`},
 		{"nested defaults", "happywan", `{"size":"1280*720","metadata":{"parameters":{"reference_task_type":"auto","audio":false,"return_last_frame":true,"watermark":false}}}`,
 			`{"size":"720p","metadata":{"ratio":"16:9","generate_audio":false,"return_last_frame":true,"watermark":false}}`},
+		{"HappyWan reference", "happywan", `{` + wanReference + `}`, `{"size":"1080p","metadata":{` + wanReference + `}}`},
+		{"HappyWan nested reference", "happywan", `{"metadata":{"parameters":{"reference_task_type":"reference","ratio":"9:16"},"content":` + video + `}}`,
+			`{"size":"1080p","metadata":{` + wanReference + `}}`},
+		{"HappyWan adaptive frames", "happywan", `{"metadata":{"reference_task_type":"auto","ratio":"adaptive","content":[` + first + "," + last + `]}}`,
+			`{"size":"1080p","metadata":{"ratio":"adaptive","content":[` + first + "," + last + `]}}`},
+		{"HappyWan reference without material", "happywan", `{"ratio":"9:16","reference_task_type":"reference"}`, ""},
+		{"HappyWan reference on frames", "happywan", `{"ratio":"9:16","reference_task_type":"reference","content":[` + first + "," + last + `]}`, ""},
+		{"HappyWan adaptive reference", "happywan", `{"ratio":"adaptive","reference_task_type":"reference","content":` + video + `}`, ""},
+		{"HappyWan duplicate mode", "happywan", `{"parameters":{"reference_task_type":"auto"},` + wanReference + `}`, ""},
+		{"HappyWan mixed modes", "happywan", `{"omni_reference_task_type":"reference",` + wanReference + `}`, ""},
+		{"HappyWan mode on Seedance", flash, `{` + wanReference + `}`, ""},
+		{"HappyWan edit", "happywan", `{"ratio":"9:16","reference_task_type":"edit","content":` + video + `}`, ""},
+		{"HappyWan extend", "happywan", `{"ratio":"9:16","reference_task_type":"extend","content":` + video + `}`, ""},
 		{"explicit reference", "doubao-seedance-2-5-260628", `{` + reference + `}`, `{"size":"720p","metadata":{` + reference + `}}`},
 		{"duplicate task type", flash, `{"omni_reference_task_type":"edit","metadata":{` + reference + `}}`, ""},
 		{"reference without material", flash, `{"ratio":"9:16","omni_reference_task_type":"reference"}`, ""},
@@ -60,7 +74,6 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 		{"adaptive frame with explicit pixels", flash, `{"size":"1280x720","ratio":"adaptive","content":[` + first + `]}`, ""},
 		{"adaptive", flash, `{"size":"1280x720","ratio":"adaptive"}`, ""},
 		{"smart duration", flash, `{"seconds":-1,"size":"1280x720"}`, ""},
-		{"edit", "happywan", `{"ratio":"16:9","parameters":{"reference_task_type":"edit"}}`, ""},
 		{"nondefault vendor option", "happywan", `{"ratio":"16:9","parameters":{"output_format":"mov"}}`, ""},
 		{"duplicate", "happywan", `{"ratio":"16:9","watermark":false,"parameters":{"watermark":true}}`, ""},
 	} {
