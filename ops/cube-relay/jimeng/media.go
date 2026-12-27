@@ -27,7 +27,7 @@ const (
 
 type mediaLimits struct {
 	seconds, prompt, total, images, videos, audio int
-	allowAudioOnly                                bool
+	allowAudioOnly, omniReference                 bool
 }
 
 type videoProfile struct {
@@ -48,8 +48,8 @@ var errReferenceUnsupported = errors.New("reference outside canvas limits")
 // bridge checks it again before uploading references or reserving credits.
 var (
 	seed20        = mediaLimits{seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3}
-	seed25        = mediaLimits{seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, allowAudioOnly: true}
-	flash         = mediaLimits{seconds: 30, prompt: 15000, total: 20, images: 10, videos: 5, audio: 5, allowAudioOnly: true}
+	seed25        = mediaLimits{seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, allowAudioOnly: true, omniReference: true}
+	flash         = mediaLimits{seconds: 30, prompt: 15000, total: 20, images: 10, videos: 5, audio: 5, allowAudioOnly: true, omniReference: true}
 	wan           = mediaLimits{seconds: 45, prompt: 20000, total: 70, images: 50, videos: 10, audio: 10}
 	files20       = fileLimits{refImage: 50 << 20, video: 50 << 20, webm: true}
 	files25       = fileLimits{refImage: 50 << 20, video: officialVideoLimit, webm: true}
@@ -95,11 +95,12 @@ type request struct {
 	Seconds  int    `json:"seconds"`
 	Size     string `json:"size"`
 	Metadata struct {
-		Ratio     string     `json:"ratio"`
-		Audio     *bool      `json:"generate_audio,omitempty"`
-		Watermark bool       `json:"watermark,omitempty"`
-		LastFrame bool       `json:"return_last_frame,omitempty"`
-		Content   []material `json:"content,omitempty"`
+		OmniReferenceTaskType *string    `json:"omni_reference_task_type,omitempty"`
+		Ratio                 string     `json:"ratio"`
+		Audio                 *bool      `json:"generate_audio,omitempty"`
+		Watermark             bool       `json:"watermark,omitempty"`
+		LastFrame             bool       `json:"return_last_frame,omitempty"`
+		Content               []material `json:"content,omitempty"`
 	} `json:"metadata"`
 }
 
@@ -110,6 +111,10 @@ func (r *request) spec() (model, mode string, ok bool) {
 	}
 	model = profile.model
 	refs := r.Metadata.Content
+	if task := r.Metadata.OmniReferenceTaskType; task != nil &&
+		(!profile.omniReference || *task != "reference" || len(refs) == 0 || refs[0].Role == "first_frame") {
+		return
+	}
 	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
 		return
 	}

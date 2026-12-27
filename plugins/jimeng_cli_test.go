@@ -17,6 +17,8 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 	require.NoError(t, err)
 	const seed20 = "doubao-seedance-2-0-260128"
 	const flash = "doubao-seedance-2-6-flash-261215"
+	const video = `[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]`
+	const reference = `"omni_reference_task_type":"reference","ratio":"9:16","content":` + video
 	for _, tc := range []struct {
 		name, model, options, want string
 	}{
@@ -28,6 +30,14 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 			`{"size":"4k","metadata":{"ratio":"1:1"}}`},
 		{"nested defaults", "happywan", `{"size":"1280*720","metadata":{"parameters":{"reference_task_type":"auto","audio":false,"return_last_frame":true,"watermark":false}}}`,
 			`{"size":"720p","metadata":{"ratio":"16:9","generate_audio":false,"return_last_frame":true,"watermark":false}}`},
+		{"explicit reference", "doubao-seedance-2-5-260628", `{` + reference + `}`, `{"size":"720p","metadata":{` + reference + `}}`},
+		{"duplicate task type", flash, `{"omni_reference_task_type":"edit","metadata":{` + reference + `}}`, ""},
+		{"reference without material", flash, `{"ratio":"9:16","omni_reference_task_type":"reference"}`, ""},
+		{"reference on first frame", flash, `{"ratio":"9:16","input_reference":"https://cdn.example.org/frame.png","omni_reference_task_type":"reference"}`, ""},
+		{"legacy Seedance", seed20, `{` + reference + `}`, ""},
+		{"other provider", "happywan", `{` + reference + `}`, ""},
+		{"edit is not reference", flash, `{"ratio":"9:16","omni_reference_task_type":"edit","content":` + video + `}`, ""},
+		{"extend is not reference", flash, `{"ratio":"9:16","omni_reference_task_type":"extend","content":` + video + `}`, ""},
 		{"fixed seed", seed20, `{"ratio":"16:9","seed":0}`, ""},
 		{"nested fixed seed", flash, `{"ratio":"16:9","metadata":{"seed":53}}`, ""},
 		{"sample", seed20, `{"ratio":"16:9","draft":true}`, ""},

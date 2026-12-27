@@ -1023,14 +1023,10 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		service.RunTaskPollingOnce(t.Context(), nil)
 		checkFrame(id, name == "happywan", "personal")
 	}
-	for _, fields := range []map[string]string{
-		{"ratio": "9:16", "generate_audio": "false"},
-		{"ratio": "9:16", "seed": "-1", "draft": "false", "audio": "false", "return_last_frame": "false"},
-		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
-	} {
+	submitForm := func(fields map[string]string) {
+		t.Helper()
 		var form bytes.Buffer
 		writer := multipart.NewWriter(&form)
-		fields["model"], fields["prompt"], fields["seconds"], fields["size"] = seed20, "water", "6", "1080p"
 		for key, value := range fields {
 			require.NoError(t, writer.WriteField(key, value))
 		}
@@ -1041,6 +1037,14 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		out := httptest.NewRecorder()
 		engine.ServeHTTP(out, req)
 		require.Equal(t, 200, out.Code, out.Body.String())
+	}
+	for _, fields := range []map[string]string{
+		{"ratio": "9:16", "generate_audio": "false"},
+		{"ratio": "9:16", "seed": "-1", "draft": "false", "audio": "false", "return_last_frame": "false"},
+		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
+	} {
+		fields["model"], fields["prompt"], fields["seconds"], fields["size"] = seed20, "water", "6", "1080p"
+		submitForm(fields)
 		assert.JSONEq(t, silent, originalBody)
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
@@ -1113,6 +1117,38 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	}
 	assert.Equal(t, beforeStaged, staged)
 	assert.Contains(t, officialBody, `"reference_task_type":"edit"`)
+
+	// Cube sends the task type in multipart metadata_json. A replay must
+	// retain it, while edit and extend must bypass ordinary m2v entirely.
+	const flash = "doubao-seedance-2-6-flash-261215"
+	const image = `{"type":"image_url","role":"reference_image","image_url":{"url":"data:image/png;base64,aQ=="}}`
+	const clip = `{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}`
+	const reference = `{"omni_reference_task_type":"reference","ratio":"9:16","generate_audio":true,"content":[` + image + `]}`
+	startStaged, startOfficial := staged, official
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference})
+	require.Equal(t, startStaged+1, staged)
+	assert.Equal(t, startOfficial, official)
+	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":8,"size":"720p","metadata":`+reference+`}`, originalBody)
+	for range 3 {
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
+	assert.Equal(t, startOfficial+1, official)
+	assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"reference","duration":8,"resolution":"720p","ratio":"9:16","generate_audio":true,"content":[`+image+`,{"type":"text","text":"drive"}]}`, officialBody)
+	for _, tc := range []struct{ mode, refs, seconds, duration string }{
+		{"edit", clip + "," + image, "", ""},
+		{"extend", clip, "4", `"duration":4,`},
+	} {
+		fields := map[string]string{"model": flash, "prompt": "drive", "size": "720p",
+			"metadata_json": `{"omni_reference_task_type":"` + tc.mode + `","ratio":"adaptive","generate_audio":false,"content":[` + tc.refs + `]}`}
+		if tc.seconds != "" {
+			fields["seconds"] = tc.seconds
+		}
+		submitForm(fields)
+		assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"`+tc.mode+`",`+tc.duration+`"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[`+tc.refs+`,{"type":"text","text":"drive"}]}`, officialBody)
+	}
+	assert.Equal(t, startOfficial+3, official)
+	assert.Equal(t, startStaged+1, staged)
+
 	beforeExpiry := official
 	expired := submit("owner", text)
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 41).Update("expired_time", time.Now().Unix()-5).Error)

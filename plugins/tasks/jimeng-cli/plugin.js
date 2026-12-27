@@ -1,7 +1,7 @@
 // Rejected candidates leave the original request to Doubao or Alibaba.
 // The bridge checks media bytes and prevents replay of CLI-only inputs.
 const SEED20 = { seconds: 15, prompt: 4000, total: 12, images: 9, videos: 3, audio: 3, audioOnly: false };
-const SEED25 = { seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, audioOnly: true };
+const SEED25 = { seconds: 30, prompt: 15000, total: 50, images: 30, videos: 10, audio: 10, audioOnly: true, omniReference: true };
 const FLASH = { ...SEED25, total: 20, images: 10, videos: 5, audio: 5 };
 const MODELS = {
   "doubao-seedance-2-0-260128": { ...SEED20, sizes: ["480p", "720p", "1080p", "4k"] },
@@ -22,14 +22,14 @@ const PIXELS = {
   "4k": ["3840x2160", "2160x3840", "2880x2880", "3326x2494", "2494x3326", "4398x1886"],
 };
 const PIXELS20 = ["864x496", "496x864", ...PIXELS["480p"].slice(2)];
-const OPTIONS = ["ratio", "resolution", "duration", "generate_audio", "audio", "seed", "draft", "watermark", "return_last_frame", "reference_task_type"];
+const OPTIONS = ["ratio", "resolution", "duration", "generate_audio", "audio", "seed", "draft", "watermark", "return_last_frame", "reference_task_type", "omni_reference_task_type"];
 const IMAGE_LIMIT = 30 * 1024 * 1024;
 
 export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.3.0",
+  version: "1.3.1",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
   description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
@@ -168,6 +168,13 @@ function decodeRequest(ctx) {
     counts.audio_url <= profile.audio && counts.video_url <= profile.videos);
   check(profile.audioOnly || !counts.audio_url || counts.video_url || counts.image_url);
   const metadata = {};
+  // Only ordinary multimodal references map to m2v. Keep Ark's explicit
+  // task type on the sealed request so a paid replay cannot infer another mode.
+  const omni = param("omni_reference_task_type");
+  if (omni !== undefined) {
+    check(profile.omniReference && omni === "reference" && refs.length && refs[0].role !== "first_frame");
+    metadata.omni_reference_task_type = omni;
+  }
   if (ratio) metadata.ratio = ratio;
   if (refs.length) metadata.content = refs;
   if (audio !== undefined) metadata.generate_audio = audio;
