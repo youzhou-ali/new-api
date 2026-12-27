@@ -67,6 +67,35 @@ func TestPricingCarriesTaskUsageSchemaAndRefreshesWithPluginGeneration(t *testin
 	assert.Equal(t, "count", refreshedPricing["pricing-usage-model"].BillingUsageSchema["clips"].Unit)
 }
 
+func TestPricingOnlyAdvertisesFreeTasksWithoutPaidFallback(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	_, err := jsplugin.DefaultRegistry.Register(pricingUsagePluginSource("1.0.0", `{}`), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("pricing-usage-probe") })
+	const name = "pricing-usage-model"
+	for i, free := range []bool{true, false} {
+		ch := &Channel{Id: 901 + i, Type: constant.ChannelTypeTaskPlugin, Models: name, Status: common.ChannelStatusEnabled}
+		ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "pricing-usage-probe"})
+		ch.SetOtherSettings(dto.ChannelOtherSettings{FreeTaskBilling: free})
+		require.NoError(t, DB.Create(ch).Error)
+		insertPricingEndpointAbility(t, ch.Id, name)
+		if free {
+			insertPricingEndpointAbility(t, ch.Id, "ordinary-model")
+		}
+		InitChannelCache()
+		prices := pricingByModel(GetPricing())
+		assert.False(t, IsFreeTaskModel("ordinary-model"))
+		assert.Equal(t, free, IsFreeTaskModel(name))
+		if free {
+			assert.Equal(t, billing_setting.BillingModeTieredExpr, prices[name].BillingMode)
+			assert.Equal(t, `tier("channel_free", 0)`, prices[name].BillingExpr)
+			assert.Zero(t, prices[name].ModelPrice)
+		} else {
+			assert.Empty(t, prices[name].BillingExpr)
+		}
+	}
+}
+
 func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 	const pluginKey = "pricing-usage-probe"

@@ -20,6 +20,7 @@ import (
 const (
 	BillingModeRatio        = "ratio"
 	BillingModeTieredExpr   = "tiered_expr"
+	FreeTaskChannelExpr     = `tier("channel_free", 0)`
 	BillingModeField        = "billing_mode"
 	BillingExprField        = "billing_expr"
 	PluginBillingExprOption = "billing_setting.plugin_billing_expr"

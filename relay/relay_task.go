@@ -265,6 +265,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
 	exprStr, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
+	freeTask := pinnedPlugin.Plugin != nil && info.ChannelOtherSettings.FreeTaskBilling
 	if pluginKey == service.JimengCLI {
 		if service.JimengOfficialPlugin(modelName) == "" || !service.JimengEnabledForToken(info.TokenId) ||
 			info.ChannelBaseUrl == "" || info.ChannelBaseUrl != service.JimengURL() || info.ChannelSetting.Proxy != "" ||
@@ -275,6 +276,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		if !ok || price != `tier("jimeng_free", 0)` || exprStr != price {
 			return nil, service.TaskErrorWrapperLocal(errors.New("personal video channel requires explicit zero pricing"), "model_price_error", http.StatusBadRequest)
 		}
+		freeTask = true
+	} else if freeTask {
+		// Snapshot zero only for this attempt. A paid retry must resolve and
+		// reserve its own price even when both channels use the same plugin.
+		exprStr, exists = billing_setting.FreeTaskChannelExpr, true
 	}
 	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	if useTiered {
@@ -311,7 +317,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		groupRatioInfo := helper.HandleGroupRatio(c, info)
 		quota, clamp := common.QuotaRoundChecked(cost * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		noteTaskQuotaClamp(info, clamp)
-		priceData = types.PriceData{FreeModel: pluginKey == service.JimengCLI, Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
+		priceData = types.PriceData{FreeModel: freeTask, Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
 		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
