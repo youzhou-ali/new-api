@@ -32,7 +32,9 @@
 
 实测发现，首帧画幅会覆盖即梦草稿中的指定画幅。显式画幅与首帧不匹配时，在生成前转官方。参考视频规格被模型拒绝时不转付费渠道。使用 1280×720 自制视频复测，两个版本的混合参考均成功。
 
-[方舟视频接口](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)省略画幅时默认自适应。即梦 CLI 两版默认均为 16:9。无首帧时，省略画幅的请求交给官方，保留其自动选取画幅的行为。有首帧且省略画幅时，交给即梦跟随首帧。显式 `adaptive` 仍交给官方。支持按文件头识别 QuickTime MOV 参考视频，仍拒绝私网地址和重定向。
+[方舟视频接口](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)省略画幅时默认自适应。使用分辨率档位时，首帧和首尾帧模式都允许省略画幅或传 `ratio=adaptive`。桥接不向 CLI 指定画幅，让即梦跟随首帧，回退时保留显式的 `adaptive`。无首帧的文生视频和多模态参考仍需固定画幅，否则交给官方。支持按文件头识别 QuickTime MOV 参考视频，仍拒绝私网地址和重定向。
+
+2026-12-27 用 Cube 客户端连接本地中转，向 Seedance 2.6 Flash 提交两张自制的 1054×878 图片，指定 720p、10 秒、静音和 `adaptive`。草稿标记为 16:9，实际成片为 1054×878，保持 527:439，无音轨，重复下载一致。八个模型的首帧与首尾帧均已离线对照官方回退请求。
 
 ## 新增视频模型
 
@@ -65,7 +67,7 @@ Seedance 2.5、2.5 Flash、2.6 和 2.6 Flash 的 `omni_reference_task_type=refer
 
 个人渠道把 `seed=-1` 视为随机生成，把 `draft=false`、`return_last_frame=false` 和 HappyWan 的 `reference_task_type=auto` 视为默认行为。`audio` 可作为 `generate_audio` 的布尔别名。8 款模型此前用同一账号下载的验收原片抽查未见可见水印，允许 `watermark=false`。桥接不擦除水印，回退时仍显式要求无水印。
 
-模型支持的标准像素尺寸可从 `size` 解析为分辨率和固定画幅，例如 `1280x720` 对应 `720p` 和 `16:9`。只匹配预设，不对任意宽高取近似值。尺寸与显式画幅冲突、固定随机种子（含 `0`）、要求水印、开启样片、自动或未指定时长、自适应画幅等请求交给官方校验。两端都不接受的参数返回 400。
+模型支持的标准像素尺寸可从 `size` 解析为分辨率和固定画幅，例如 `1280x720` 对应 `720p` 和 `16:9`。只匹配预设，不对任意宽高取近似值。固定像素尺寸与显式画幅冲突（含 `adaptive`）、固定随机种子（含 `0`）、要求水印、开启样片、自动或未指定时长的请求交给官方校验。两端都不接受的参数返回 400。
 
 `return_last_frame=true` 时，从交付视频提取最后一个显示帧，以中转已有的产物格式提供下载。Seedance 返回 PNG，HappyWan 返回 JPEG 并在查询结果提供相对路径 `last_frame_url`。两者均可用原 Token 请求 `/v1/tasks/{task_id}/artifacts/last_frame/content`。官方回退只展示对应官方任务实际返回的产物，仍使用原任务号。输出尾帧与输入素材中的 `role=last_frame` 相互独立。
 

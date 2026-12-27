@@ -30,7 +30,9 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 ### 视频扩展发布与回退
 
-先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r5` 镜像 ID 一致。r4 也会返回 `/ready` 204，但会拒绝新插件传来的 `omni_reference_task_type`。用 Cube 的 `metadata_json` 提交一条带参考图和 `omni_reference_task_type=reference` 的测试请求，核对实际渠道和零价账单。
+先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r6` 镜像 ID 一致。r4、r5 也会返回 `/ready` 204，但 r4 会拒绝 `omni_reference_task_type`，两者都会拒绝显式 `ratio=adaptive` 的首帧请求。
+
+用 Cube 分别提交带参考图的 `omni_reference_task_type=reference` 和带首尾帧的 `ratio=adaptive`，核对实际渠道和零价账单。首尾帧用相同的非 16:9 画幅，指定分辨率档位和时长，以下载文件的实际宽高核对画幅。
 
 核对容器内 FFmpeg 可执行。用原 Token 重复下载视频和所请求的尾帧，比对摘要。检查静音结果没有音轨、缺省保留原片，尾帧与最后显示帧一致。指定 `watermark=false` 时检查原片是否有可见水印，若有则撤回对应模型的个人优先级。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
 

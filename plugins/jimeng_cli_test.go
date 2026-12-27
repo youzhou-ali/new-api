@@ -19,6 +19,8 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 	const flash = "doubao-seedance-2-6-flash-261215"
 	const video = `[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]`
 	const reference = `"omni_reference_task_type":"reference","ratio":"9:16","content":` + video
+	const first = `{"type":"image_url","role":"first_frame","image_url":{"url":"https://cdn.example.org/start.png"}}`
+	const last = `{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/end.png"}}`
 	for _, tc := range []struct {
 		name, model, options, want string
 	}{
@@ -48,6 +50,14 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 		{"nonstandard size", seed20, `{"size":"1234x768","ratio":"16:9"}`, ""},
 		{"unavailable 4k", flash, `{"size":"3840x2160"}`, ""},
 		{"unspecified framing", flash, `{"size":"720p"}`, ""},
+		{"adaptive first frame", seed20, `{"ratio":"adaptive","input_reference":"https://cdn.example.org/start.png"}`,
+			`{"size":"720p","metadata":{"ratio":"adaptive","content":[` + first + `]}}`},
+		{"adaptive frame pair", flash, `{"size":"720p","metadata":{"ratio":"adaptive","content":[` + first + "," + last + `]}}`,
+			`{"size":"720p","metadata":{"ratio":"adaptive","content":[` + first + "," + last + `]}}`},
+		{"adaptive text", flash, `{"ratio":"adaptive"}`, ""},
+		{"adaptive reference", flash, `{"ratio":"adaptive","content":` + video + `}`, ""},
+		{"adaptive last frame alone", "happywan", `{"ratio":"adaptive","content":[` + last + `]}`, ""},
+		{"adaptive frame with explicit pixels", flash, `{"size":"1280x720","ratio":"adaptive","content":[` + first + `]}`, ""},
 		{"adaptive", flash, `{"size":"1280x720","ratio":"adaptive"}`, ""},
 		{"smart duration", flash, `{"seconds":-1,"size":"1280x720"}`, ""},
 		{"edit", "happywan", `{"ratio":"16:9","parameters":{"reference_task_type":"edit"}}`, ""},

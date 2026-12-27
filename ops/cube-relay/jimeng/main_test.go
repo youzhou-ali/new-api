@@ -230,6 +230,49 @@ func TestVideoProfiles(t *testing.T) {
 	}
 }
 
+func TestAdaptiveFrameRatio(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "auth account") data='{"userId":17,"availableCredits":"1000"}';;
+  "resource upload") data='{"resourceId":"frame"}';;
+  "resource get") data='{"image":{"width":1054,"height":878}}';;
+  "node create")
+    echo "$@" > "$(dirname "$0")/draft"
+    data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"first_last_frame","durationSeconds":5,"resolution":"720p","ratio":"16:9","outputCount":1,"references":[{"id":"frame"},{"id":"frame"}]}}}';;
+  "node quote") data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}';;
+  *) exit 2;;
+esac
+echo '{"ok":true,"data":'"$data"'}'
+`), 0700))
+	var req request
+	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
+	req.Metadata.Ratio = "adaptive"
+	_, _, valid := req.spec()
+	assert.False(t, valid)
+	image := "\x89PNG\r\n\x1a\n" + strings.Repeat("x", 512)
+	src := &source{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(image))}
+	req.Metadata.Content = []material{{Type: "image_url", Role: "reference_image", Image: src}}
+	_, _, valid = req.spec()
+	assert.False(t, valid)
+	req.Metadata.Content[0].Role = "first_frame"
+	_, _, valid = req.spec()
+	require.True(t, valid)
+	req.Metadata.Content = append(req.Metadata.Content, material{Type: "image_url", Role: "last_frame", Image: src})
+	j := job{result: result{ID: testID}}
+	_, reason := s.prepare(&j, req)
+	require.Empty(t, reason)
+	args, err := os.ReadFile(s.dir + "/draft")
+	require.NoError(t, err)
+	assert.Contains(t, string(args), "--mode first_last_frame")
+	assert.NotContains(t, string(args), "--ratio")
+	req.Metadata.Ratio = "16:9"
+	_, reason = s.prepare(&j, req)
+	assert.Equal(t, "frame_ratio_unsupported", reason)
+}
+
 func TestExplicitReferenceMode(t *testing.T) {
 	const body = `{"model":"doubao-seedance-2-6-flash-261215","prompt":"water","size":"720p","seconds":8,"metadata":{"ratio":"9:16","omni_reference_task_type":"reference","content":[{"role":"reference_image","type":"image_url","image_url":{"url":"https://cdn.example.org/image.png"}}]}}`
 	s := bridgeForTest(t)

@@ -104,6 +104,15 @@ type request struct {
 	} `json:"metadata"`
 }
 
+// The CLI follows the first frame when --ratio is omitted. Keep the
+// original metadata unchanged for a possible official replay.
+func (r *request) fixedRatio() string {
+	if r.Metadata.Ratio == "adaptive" {
+		return ""
+	}
+	return r.Metadata.Ratio
+}
+
 func (r *request) spec() (model, mode string, ok bool) {
 	profile, known := videoProfiles[r.Model]
 	if !known {
@@ -115,11 +124,12 @@ func (r *request) spec() (model, mode string, ok bool) {
 		(!profile.omniReference || *task != "reference" || len(refs) == 0 || refs[0].Role == "first_frame") {
 		return
 	}
-	if r.Metadata.Ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
+	ratio := r.fixedRatio()
+	if ratio == "" && (len(refs) == 0 || refs[0].Role != "first_frame") {
 		return
 	}
 	if r.Metadata.Watermark || r.Seconds < 4 || r.Seconds > profile.seconds || !slices.Contains(profile.sizes, r.Size) ||
-		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, r.Metadata.Ratio) ||
+		!slices.Contains([]string{"", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}, ratio) ||
 		len(refs) > profile.total || strings.TrimSpace(r.Prompt) == "" || strings.ContainsAny(r.Prompt, "\x00") || len([]rune(r.Prompt)) > profile.prompt {
 		return
 	}

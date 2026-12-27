@@ -133,7 +133,7 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 		return receipt{}, "storage_error"
 	}
 	defer os.RemoveAll(dir)
-	ratio := r.Metadata.Ratio
+	ratio := r.fixedRatio()
 	// The CLI requires node_ followed by ten lowercase Crockford digits.
 	nodeID := make([]byte, 10)
 	rand.Read(nodeID)
@@ -193,7 +193,7 @@ func (s *server) prepare(j *job, r request) (receipt, string) {
 		}
 		// Canvas follows the first frame even when its draft reports the
 		// requested ratio. Never silently turn a portrait request into landscape.
-		if m.Role == "first_frame" && r.Metadata.Ratio != "" {
+		if m.Role == "first_frame" && ratio != "" {
 			src, code := s.preflight("resource", "get", "--resource-id", up.ResourceID, "--project-id", s.project)
 			if code != 0 || src.Image.Width < 1 || src.Image.Height < 1 {
 				return receipt{}, preflightFailure(code, "invalid_media")

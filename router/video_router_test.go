@@ -1023,12 +1023,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		service.RunTaskPollingOnce(t.Context(), nil)
 		checkFrame(id, name == "happywan", "personal")
 	}
-	submitForm := func(fields map[string]string) {
+	submitForm := func(fields map[string]string, firstFrame string) {
 		t.Helper()
 		var form bytes.Buffer
 		writer := multipart.NewWriter(&form)
 		for key, value := range fields {
 			require.NoError(t, writer.WriteField(key, value))
+		}
+		if firstFrame != "" {
+			part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="first.png"`}, "Content-Type": {"image/png"}})
+			require.NoError(t, err)
+			_, err = part.Write([]byte(firstFrame))
+			require.NoError(t, err)
 		}
 		require.NoError(t, writer.Close())
 		req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
@@ -1044,7 +1050,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
 	} {
 		fields["model"], fields["prompt"], fields["seconds"], fields["size"] = seed20, "water", "6", "1080p"
-		submitForm(fields)
+		submitForm(fields, "")
 		assert.JSONEq(t, silent, originalBody)
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
@@ -1125,7 +1131,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const clip = `{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}`
 	const reference = `{"omni_reference_task_type":"reference","ratio":"9:16","generate_audio":true,"content":[` + image + `]}`
 	startStaged, startOfficial := staged, official
-	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference})
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference}, "")
 	require.Equal(t, startStaged+1, staged)
 	assert.Equal(t, startOfficial, official)
 	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":8,"size":"720p","metadata":`+reference+`}`, originalBody)
@@ -1143,11 +1149,27 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		if tc.seconds != "" {
 			fields["seconds"] = tc.seconds
 		}
-		submitForm(fields)
+		submitForm(fields, "")
 		assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"`+tc.mode+`",`+tc.duration+`"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[`+tc.refs+`,{"type":"text","text":"drive"}]}`, officialBody)
 	}
 	assert.Equal(t, startOfficial+3, official)
 	assert.Equal(t, startStaged+1, staged)
+
+	// Cube sends the first frame as a file and the last one in metadata.
+	// A paid retry must preserve the adaptive ratio, both frames and silence.
+	const firstFrame = `{"type":"image_url","role":"first_frame","image_url":{"url":"data:image/png;base64,YQ=="}}`
+	const lastFrame = `{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}`
+	startStaged, startOfficial = staged, official
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "10",
+		"metadata_json": `{"ratio":"adaptive","generate_audio":false,"content":[` + lastFrame + `]}`}, "a")
+	require.Equal(t, startStaged+1, staged)
+	require.Equal(t, startOfficial, official)
+	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":10,"size":"720p","metadata":{"ratio":"adaptive","generate_audio":false,"content":[`+firstFrame+`,`+lastFrame+`]}}`, originalBody)
+	for range 3 {
+		service.RunTaskPollingOnce(t.Context(), nil)
+	}
+	assert.Equal(t, startOfficial+1, official)
+	assert.JSONEq(t, `{"model":"`+flash+`","duration":10,"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[`+firstFrame+`,`+lastFrame+`,{"type":"text","text":"drive"}]}`, officialBody)
 
 	beforeExpiry := official
 	expired := submit("owner", text)
