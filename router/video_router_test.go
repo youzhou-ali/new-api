@@ -956,13 +956,12 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	signature, err := service.IssueTaskArtifactAccess(direct, "video")
 	require.NoError(t, err)
 	send("sibling", content+"?access="+signature, "", 404)
-	// The official API leaves an omitted ratio to the model. In particular
-	// text and reference requests must not become fixed landscape requests.
+	// Without a hint or a visual input there is nothing to check at the bridge.
 	for _, name := range []string{seed20, seed25} {
 		body := strings.Replace(text, seed20, name, 1)
-		submit("owner", strings.Replace(body, `"ratio":"9:16"`, `"content":[{"type":"image_url","role":"reference_image","image_url":{"url":"https://cdn.example.org/portrait.png"}}]`, 1))
+		submit("owner", strings.Replace(body, `"ratio":"9:16"`, "", 1))
 		assert.NotContains(t, officialBody, `"ratio"`)
-		assert.Contains(t, officialBody, "portrait.png")
+		assert.Contains(t, officialBody, name)
 	}
 	assert.Equal(t, 5, official)
 	assert.Equal(t, 2, staged)
@@ -1023,12 +1022,18 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		service.RunTaskPollingOnce(t.Context(), nil)
 		checkFrame(id, name == "happywan", "personal")
 	}
-	submitForm := func(fields map[string]string) {
+	submitForm := func(fields map[string]string, firstFrame string) {
 		t.Helper()
 		var form bytes.Buffer
 		writer := multipart.NewWriter(&form)
 		for key, value := range fields {
 			require.NoError(t, writer.WriteField(key, value))
+		}
+		if firstFrame != "" {
+			part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="first.png"`}, "Content-Type": {"image/png"}})
+			require.NoError(t, err)
+			_, err = part.Write([]byte(firstFrame))
+			require.NoError(t, err)
 		}
 		require.NoError(t, writer.Close())
 		req := httptest.NewRequest(http.MethodPost, "/v1/videos", &form)
@@ -1044,7 +1049,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		{"metadata_json": `{"ratio":"9:16","generate_audio":false}`},
 	} {
 		fields["model"], fields["prompt"], fields["seconds"], fields["size"] = seed20, "water", "6", "1080p"
-		submitForm(fields)
+		submitForm(fields, "")
 		assert.JSONEq(t, silent, originalBody)
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
@@ -1109,6 +1114,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	for _, request := range []string{
 		`{"model":"happywan","prompt":"water","seconds":2,"metadata":{"ratio":"16:9","generate_audio":false}}`,
 		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"ratio":"16:9","content":[{"type":"image_url","role":"last_frame","image_url":{"url":"https://cdn.example.org/frame.png"}}]}}`,
+		`{"model":"happywan","prompt":"water","seconds":4,"metadata":{"reference_task_type":"extend","ratio":"adaptive","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
 		`{"model":"happywan","prompt":"water","metadata":{"reference_task_type":"edit","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}]}}`,
 	} {
 		id := submit("owner", request)
@@ -1125,7 +1131,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const clip = `{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}`
 	const reference = `{"omni_reference_task_type":"reference","ratio":"9:16","generate_audio":true,"content":[` + image + `]}`
 	startStaged, startOfficial := staged, official
-	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference})
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference}, "")
 	require.Equal(t, startStaged+1, staged)
 	assert.Equal(t, startOfficial, official)
 	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":8,"size":"720p","metadata":`+reference+`}`, originalBody)
@@ -1143,11 +1149,45 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		if tc.seconds != "" {
 			fields["seconds"] = tc.seconds
 		}
-		submitForm(fields)
+		submitForm(fields, "")
 		assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"`+tc.mode+`",`+tc.duration+`"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[`+tc.refs+`,{"type":"text","text":"drive"}]}`, officialBody)
 	}
 	assert.Equal(t, startOfficial+3, official)
 	assert.Equal(t, startStaged+1, staged)
+
+	// Cube sends the first frame as a file and the last one in metadata.
+	// A paid retry must preserve the adaptive ratio, both frames and silence.
+	const firstFrame = `{"type":"image_url","role":"first_frame","image_url":{"url":"data:image/png;base64,YQ=="}}`
+	const lastFrame = `{"type":"image_url","role":"last_frame","image_url":{"url":"data:image/png;base64,Yg=="}}`
+	const frameMetadata = `{"ratio":"adaptive","generate_audio":false,"content":[` + lastFrame + `]}`
+	const stagedFrames = `{"ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `]}`
+	const wanReference = `{"reference_task_type":"reference","ratio":"9:16","generate_audio":false,"content":[` + image + `,` + clip + `]}`
+	const adaptiveReference = `{"reference_task_type":"reference","ratio":"adaptive","content":[` + image + `,` + clip + `]}`
+	const unframedReference = `{"omni_reference_task_type":"reference","content":[` + image + `]}`
+	fallbackReason = "frame_ratio_unsupported"
+	for _, tc := range []struct{ model, first, metadata, stagedMetadata, upstream string }{
+		{flash, "a", frameMetadata, stagedFrames,
+			`{"model":"` + flash + `","duration":10,"resolution":"720p","ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `,{"type":"text","text":"drive"}]}`},
+		{"happywan", "a", frameMetadata, stagedFrames,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"first_frame","url":"data:image/png;base64,YQ=="},{"type":"last_frame","url":"data:image/png;base64,Yg=="}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","audio":false}}`},
+		{"happywan", "", wanReference, wanReference,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"9:16","reference_task_type":"reference","audio":false}}`},
+		{"happywan", "", adaptiveReference, adaptiveReference,
+			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","reference_task_type":"reference"}}`},
+		{flash, "", unframedReference, unframedReference,
+			`{"model":"` + flash + `","duration":10,"resolution":"720p","omni_reference_task_type":"reference","content":[` + image + `,{"type":"text","text":"drive"}]}`},
+	} {
+		startStaged, startOfficial = staged, official
+		submitForm(map[string]string{"model": tc.model, "prompt": "drive", "size": "720p", "seconds": "10", "metadata_json": tc.metadata}, tc.first)
+		require.Equal(t, startStaged+1, staged)
+		require.Equal(t, startOfficial, official)
+		assert.JSONEq(t, `{"model":"`+tc.model+`","prompt":"drive","seconds":10,"size":"720p","metadata":`+tc.stagedMetadata+`}`, originalBody)
+		for range 3 {
+			service.RunTaskPollingOnce(t.Context(), nil)
+		}
+		assert.Equal(t, startOfficial+1, official)
+		assert.JSONEq(t, tc.upstream, officialBody)
+	}
 
 	beforeExpiry := official
 	expired := submit("owner", text)
