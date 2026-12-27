@@ -688,6 +688,7 @@ export function extractUsage() { return {seconds:2}; }
 	pricier := map[string]string{"retry-a::declared-model": `tier("a", u("seconds") * 0.05)`, "retry-b::declared-model": `tier("b", u("seconds") * 0.4)`}
 	for _, tc := range []struct {
 		name, perCallPrice, wantCode string
+		freeAttempt                  string
 		expressions                  map[string]string
 		wallet, wantQuota            int
 		wantSubmitted                []string
@@ -695,6 +696,9 @@ export function extractUsage() { return {seconds:2}; }
 		{name: "per-call plugin drops the previous expression", expressions: map[string]string{"retry-a::declared-model": `tier("a", u("seconds") * 0.02)`}, perCallPrice: `{"declared-model":0.04}`, wallet: 1 << 30, wantQuota: 40000, wantSubmitted: []string{"a", "b"}},
 		{name: "pricier plugin is held before submission", expressions: pricier, perCallPrice: `{}`, wallet: 1 << 30, wantQuota: 400000, wantSubmitted: []string{"a", "b"}},
 		{name: "unaffordable plugin is never submitted", expressions: pricier, perCallPrice: `{}`, wallet: 100000, wantCode: "insufficient_user_quota", wantSubmitted: []string{"a"}},
+		{name: "same plugin paid fallback holds its full price", freeAttempt: "a", expressions: pricier, perCallPrice: `{}`, wallet: 400000, wantQuota: 400000, wantSubmitted: []string{"a", "b"}},
+		{name: "free attempt never discounts an unaffordable fallback", freeAttempt: "a", expressions: pricier, perCallPrice: `{}`, wallet: 1, wantCode: "insufficient_user_quota", wantSubmitted: []string{"a"}},
+		{name: "same plugin free fallback settles at zero", freeAttempt: "b", expressions: pricier, perCallPrice: `{}`, wallet: 400000, wantQuota: 0, wantSubmitted: []string{"a", "b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saveBillingConfig(t)
@@ -738,8 +742,13 @@ export function extractUsage() { return {seconds:2}; }
 			var result *TaskSubmitResult
 			var taskErr *dto.TaskError
 			for _, attempt := range []string{"a", "b"} {
-				plugin, ok := registry.Generation().Get("retry-" + attempt)
+				pluginKey := "retry-" + attempt
+				if tc.freeAttempt != "" {
+					pluginKey = "retry-b"
+				}
+				plugin, ok := registry.Generation().Get(pluginKey)
 				require.True(t, ok)
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, kitdto.ChannelOtherSettings{FreeTaskBilling: attempt == tc.freeAttempt})
 				c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
 				c.Set("task_plugin_key", plugin.Meta.Key)
 				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL+"/"+attempt)
@@ -751,6 +760,10 @@ export function extractUsage() { return {seconds:2}; }
 			}
 
 			require.Equal(t, tc.wantSubmitted, submitted)
+			if tc.freeAttempt == "a" {
+				assert.Zero(t, heldAtSubmit[0])
+				assert.False(t, info.PriceData.FreeModel)
+			}
 			if tc.wantCode != "" {
 				require.NotNil(t, taskErr)
 				assert.Equal(t, tc.wantCode, taskErr.Code)
@@ -759,6 +772,15 @@ export function extractUsage() { return {seconds:2}; }
 			}
 			require.Nil(t, taskErr, "submission error: %+v", taskErr)
 			assert.Equal(t, tc.wantQuota, result.Quota)
+			if tc.freeAttempt == "b" {
+				assert.Equal(t, 400000, heldAtSubmit[0])
+				assert.True(t, info.PriceData.FreeModel)
+				require.NotNil(t, info.TieredBillingSnapshot)
+				settlement, _, err := service.EvaluateTaskCompletionUsage(info.TieredBillingSnapshot, map[string]any{"seconds": float64(12)})
+				require.NoError(t, err)
+				assert.Zero(t, settlement.ActualQuotaAfterGroup)
+				return
+			}
 			assert.Equal(t, tc.wantQuota, heldAtSubmit[1], "plugin B must not see the request before its price is held")
 			if tc.perCallPrice != `{}` {
 				assert.Nil(t, info.TieredBillingSnapshot, "a per-call plugin must not settle with the previous plugin's expression")

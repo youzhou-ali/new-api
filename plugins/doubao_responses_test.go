@@ -246,6 +246,15 @@ func TestDoubaoImageSubmission(t *testing.T) {
 		wantBody   map[string]any // upstream fields whose value differs from the request
 		wantFacts  map[string]any
 	}{
+		{"5.5 accepts UHD pixels and a transparent background", "doubao-seedream-5-5-261028",
+			map[string]any{"prompt": "a cat", "size": "3840x2160", "background": "transparent", "output_format": "png"},
+			"text_to_image", nil, facts(map[string]any{"images_above_1_5k": float64(1)})},
+		{"5.5 reserves its full layer limit", "doubao-seedream-5-5-261028",
+			map[string]any{"image": reference, "layer_decomposition": true, "size": "auto"},
+			"image_to_image", nil, facts(map[string]any{"images_above_1_5k": float64(100), "input_images": float64(1), "layer_decomposition": true})},
+		{"4.0 April revision accepts 1K", "doubao-seedream-4-0-20260415",
+			map[string]any{"prompt": "a cat", "size": "1K"},
+			"text_to_image", nil, facts(map[string]any{"images_up_to_1_5k": float64(1)})},
 		{"text to image with a preset size", "doubao-seedream-4-0-250828",
 			map[string]any{"prompt": "a cat", "size": "2K", "watermark": false, "response_format": "url", "stream": false, "seed": 42, "guidance_scale": 2.5},
 			"text_to_image", nil, facts(map[string]any{"images_above_1_5k": float64(1)})},
@@ -351,6 +360,8 @@ func TestDoubaoImageSubmission(t *testing.T) {
 		layered := []string{"images_up_to_1_5k", "images_above_1_5k", "input_images", "layer_decomposition"}
 		oneTier := []string{"images_above_1_5k", "input_images"}
 		for name, usageKeys := range map[string][]string{
+			"doubao-seedream-5-5-261028":       layered,
+			"doubao-seedream-4-0-20260415":     {"images_up_to_1_5k", "images_above_1_5k", "input_images"},
 			"doubao-seedream-5-0-pro-260628":   layered,
 			"doubao-seedream-5-0-flash-260915": layered,
 			"doubao-seedream-5-0-lite-260128":  oneTier,
@@ -732,6 +743,7 @@ func TestDoubaoImageValidation(t *testing.T) {
 		body    map[string]any
 		wantErr string
 	}{
+		{"5.5 rejects oversized images", "doubao-seedream-5-5-261028", map[string]any{"prompt": "a cat", "size": "3841x2160"}, "outside the model's pixel"},
 		{"prompt is required", v40, map[string]any{}, "prompt is required"},
 		{"client streaming is rejected", v40, map[string]any{"prompt": "a cat", "stream": true}, "stream is not supported"},
 		{"base64 responses are not deliverable", v40, map[string]any{"prompt": "a cat", "response_format": "b64_json"}, "response_format must be url"},

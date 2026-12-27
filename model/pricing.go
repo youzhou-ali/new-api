@@ -67,6 +67,7 @@ var (
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
+	freeTaskModels        = make(map[string]bool)
 	modelEnableGroupsLock = sync.RWMutex{}
 )
 
@@ -117,6 +118,15 @@ func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 		return endpoints
 	}
 	return make([]constant.EndpointType, 0)
+}
+
+// IsFreeTaskModel is for catalog visibility only. Submissions always use the
+// actual channel selected for that attempt, including on paid fallbacks.
+func IsFreeTaskModel(name string) bool {
+	GetPricing()
+	modelEnableGroupsLock.RLock()
+	defer modelEnableGroupsLock.RUnlock()
+	return freeTaskModels[name]
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
@@ -228,6 +238,9 @@ func updatePricing() {
 	}
 
 	modelGroupsMap := make(map[string]*types.Set[string])
+	pluginGeneration := jsplugin.DefaultRegistry.Generation()
+	freeChannels := make(map[int]bool)
+	allFree := make(map[string]bool)
 
 	for _, ability := range enableAbilities {
 		groups, ok := modelGroupsMap[ability.Model]
@@ -236,6 +249,21 @@ func updatePricing() {
 			modelGroupsMap[ability.Model] = groups
 		}
 		groups.Add(ability.Group)
+
+		// Only advertise a model as free if every enabled route opts in.
+		// A missing channel or an invalid setting must not imply a zero price.
+		if _, declared := pluginGeneration.GetByModel(ability.Model); !declared {
+			continue
+		}
+		free, checked := freeChannels[ability.ChannelId]
+		if !checked {
+			ch, err := CacheGetChannel(ability.ChannelId)
+			var settings dto.ChannelOtherSettings
+			free = err == nil && ch != nil && ch.OtherSettings != "" &&
+				common.UnmarshalJsonStr(ch.OtherSettings, &settings) == nil && settings.FreeTaskBilling
+			freeChannels[ability.ChannelId] = free
+		}
+		allFree[ability.Model] = free && (!ok || allFree[ability.Model])
 	}
 
 	//这里使用切片而不是Set，因为一个模型可能支持多个端点类型，并且第一个端点是优先使用端点
@@ -324,7 +352,6 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
-	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
@@ -396,6 +423,13 @@ func updatePricing() {
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
 			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
 		}
+		if allFree[model] {
+			pricing.BillingMode = billing_setting.BillingModeTieredExpr
+			pricing.BillingExpr = billing_setting.FreeTaskChannelExpr
+			pricing.QuotaType, pricing.ModelPrice, pricing.ModelRatio = 1, 0, 0
+			pricingMap = append(pricingMap, pricing)
+			continue
+		}
 		providers := pluginGeneration.PluginsByModel(model)
 		hasProviderOverride := false
 		for _, provider := range providers {
@@ -435,6 +469,7 @@ func updatePricing() {
 
 	// 刷新缓存映射，供高并发快速查询
 	modelEnableGroupsLock.Lock()
+	freeTaskModels = allFree
 	modelEnableGroups = make(map[string][]string)
 	modelQuotaTypeMap = make(map[string]int)
 	for _, p := range pricingMap {
