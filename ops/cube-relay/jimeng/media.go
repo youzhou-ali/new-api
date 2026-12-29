@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -105,6 +106,8 @@ type request struct {
 		Watermark             bool       `json:"watermark,omitempty"`
 		LastFrame             bool       `json:"return_last_frame,omitempty"`
 		Content               []material `json:"content,omitempty"`
+		// Distinguish an omitted Ark timeout from an explicit JSON null.
+		ExecutionExpiresAfter json.RawMessage `json:"execution_expires_after,omitempty"`
 	} `json:"metadata"`
 }
 
@@ -172,6 +175,12 @@ func (r *request) spec() (model, mode string, ok bool) {
 	profile, known := videoProfiles[r.Model]
 	if !known {
 		return
+	}
+	if raw := r.Metadata.ExecutionExpiresAfter; raw != nil {
+		expiry, err := strconv.Atoi(string(raw))
+		if !strings.HasPrefix(r.Model, "doubao-seedance-") || err != nil || expiry < 3600 || expiry > 259200 {
+			return
+		}
 	}
 	model = profile.model
 	refs := r.Metadata.Content

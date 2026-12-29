@@ -42,6 +42,27 @@ func bridgeRequest(s *server, path, data, key string) *httptest.ResponseRecorder
 	return w
 }
 
+func TestSeedanceExecutionExpiry(t *testing.T) {
+	s := bridgeForTest(t)
+	const body = `{"model":"doubao-seedance-2-5-260628","prompt":"water","seconds":5,"size":"720p","metadata":{"ratio":"16:9","execution_expires_after":3600}}`
+	for _, value := range []string{"3599", "259201", "3600.5", `"3600"`, "null", "true"} {
+		invalid := strings.Replace(body, "3600", value, 1)
+		assert.Equal(t, http.StatusBadRequest, bridgeRequest(s, "", invalid, s.key).Code, value)
+	}
+	assert.Equal(t, http.StatusBadRequest, bridgeRequest(s, "", strings.Replace(body, model25, happyWan, 1), s.key).Code)
+	assert.Equal(t, http.StatusBadRequest, bridgeRequest(s, "", strings.Replace(body, "execution_expires_after", "unknown", 1), s.key).Code)
+	require.Equal(t, http.StatusAccepted, bridgeRequest(s, "", body, s.key).Code)
+	// A different valid expiry must not replace the request bound to this ID.
+	assert.Equal(t, http.StatusConflict, bridgeRequest(s, "", strings.Replace(body, "3600", "259200", 1), s.key).Code)
+	j, err := s.activate(testID)
+	require.NoError(t, err)
+	j.finish("fallback", "insufficient_credits")
+	require.NoError(t, s.save(j))
+	claim := bridgeRequest(s, "/claim", "", s.key)
+	require.Equal(t, http.StatusOK, claim.Code)
+	assert.Equal(t, body, claim.Body.String())
+}
+
 func TestSingleUseOfficialClaim(t *testing.T) {
 	s := bridgeForTest(t)
 	require.Equal(t, 401, bridgeRequest(s, "", testPayload, "bad").Code)
