@@ -25,6 +25,21 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, options, want string
 	}{
+		{"expiry at minimum", seed20, `{"ratio":"16:9","execution_expires_after":3600}`,
+			`{"size":"720p","metadata":{"ratio":"16:9","execution_expires_after":3600}}`},
+		{"expiry on first frame", flash, `{"input_reference":"https://cdn.example.org/start.png","metadata":{"execution_expires_after":259200}}`,
+			`{"size":"720p","metadata":{"content":[` + first + `],"execution_expires_after":259200}}`},
+		{"expiry in metadata_json", flash, `{"ratio":"16:9","metadata_json":{"execution_expires_after":7200}}`,
+			`{"size":"720p","metadata":{"ratio":"16:9","execution_expires_after":7200}}`},
+		{"conflicting metadata aliases", flash, `{"ratio":"16:9","metadata":{"execution_expires_after":3600},"metadata_json":{"execution_expires_after":7200}}`, ""},
+		{"expiry below minimum", flash, `{"ratio":"16:9","execution_expires_after":3599}`, ""},
+		{"expiry above maximum", flash, `{"ratio":"16:9","execution_expires_after":259201}`, ""},
+		{"fractional expiry", flash, `{"ratio":"16:9","execution_expires_after":3600.5}`, ""},
+		{"string expiry", flash, `{"ratio":"16:9","execution_expires_after":"3600"}`, ""},
+		{"boolean expiry", flash, `{"ratio":"16:9","execution_expires_after":true}`, ""},
+		{"null expiry", flash, `{"ratio":"16:9","execution_expires_after":null}`, ""},
+		{"duplicate expiry", flash, `{"ratio":"16:9","execution_expires_after":3600,"metadata":{"execution_expires_after":7200}}`, ""},
+		{"HappyWan expiry", "happywan", `{"ratio":"16:9","metadata":{"execution_expires_after":3600}}`, ""},
 		{"portrait", flash, `{"size":"1080X1920","seed":-1,"draft":false,"return_last_frame":false}`,
 			`{"size":"1080p","metadata":{"ratio":"9:16"}}`},
 		{"low resolution", seed20, `{"size":"864x496","resolution":"480p"}`,
@@ -106,5 +121,16 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 			require.NoError(t, err)
 			assert.JSONEq(t, tc.want, string(encoded))
 		})
+	}
+	for _, value := range []string{"3600.0", "3.6e3", "3600s", "0x1000", " 3600", "-3600", "0"} {
+		fields := map[string][]string{
+			"model": {flash}, "prompt": {"water"}, "seconds": {"5"}, "ratio": {"16:9"},
+			"execution_expires_after": {value},
+		}
+		var intent map[string]any
+		err := plugin.Engine.CallPathInto(t.Context(), &intent, "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": flash, "body": map[string]any{"kind": "multipart", "fields": fields},
+		})
+		require.ErrorContains(t, err, "requires the official video channel", value)
 	}
 }

@@ -889,7 +889,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Zero(t, official)
 	fallback = true
 	send("owner", "/v1/tasks/"+id+"/artifacts/last_frame/content", "", 404)
-	parent := submit("owner", strings.Replace(strings.Replace(silent, seed20, seed25, 1), `"metadata":`, `"seed":-1,"draft":false,"return_last_frame":true,"watermark":false,"metadata":`, 1))
+	parent := submit("owner", strings.Replace(strings.Replace(silent, seed20, seed25, 1), `"metadata":`, `"seed":-1,"draft":false,"return_last_frame":true,"watermark":false,"execution_expires_after":3600,"metadata":`, 1))
 	stagedParent, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -915,7 +915,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.NotContains(t, completed, "official.mp4")
 	assert.Equal(t, "official-video", send("owner", "/v1/videos/"+parent+"/content", "", 200))
 	send("sibling", "/v1/videos/"+parent+"/content", "", 404)
-	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16","generate_audio":false,"watermark":false,"return_last_frame":true}`, officialBody)
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"water"}],"duration":6,"resolution":"1080p","ratio":"9:16","generate_audio":false,"watermark":false,"return_last_frame":true,"execution_expires_after":3600}`, officialBody)
 	checkFrame(parent, false, "official")
 	task, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
@@ -999,6 +999,9 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	// Silent requests still use the personal channel on every supported model.
 	for _, name := range personal {
 		body := strings.Replace(strings.Replace(silent, seed20, name, 1), "1080p", "720p", 1)
+		if name != "happywan" {
+			body = strings.Replace(body, `"ratio":`, `"execution_expires_after":3600,"ratio":`, 1)
+		}
 		id := submit("owner", body)
 		assert.JSONEq(t, body, originalBody)
 		service.RunTaskPollingOnce(t.Context(), nil)
@@ -1124,22 +1127,22 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	assert.Equal(t, beforeStaged, staged)
 	assert.Contains(t, officialBody, `"reference_task_type":"edit"`)
 
-	// Cube sends the task type in multipart metadata_json. A replay must
-	// retain it, while edit and extend must bypass ordinary m2v entirely.
+	// LiteLLM sends the expiry as a top-level form field alongside Cube's
+	// metadata_json. A paid replay must preserve both on the Ark request.
 	const flash = "doubao-seedance-2-6-flash-261215"
 	const image = `{"type":"image_url","role":"reference_image","image_url":{"url":"data:image/png;base64,aQ=="}}`
 	const clip = `{"type":"video_url","role":"reference_video","video_url":{"url":"https://cdn.example.org/clip.mp4"}}`
-	const reference = `{"omni_reference_task_type":"reference","ratio":"9:16","generate_audio":true,"content":[` + image + `]}`
+	const reference = `"omni_reference_task_type":"reference","ratio":"9:16","generate_audio":true,"content":[` + image + `]`
 	startStaged, startOfficial := staged, official
-	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "metadata_json": reference}, "")
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "size": "720p", "seconds": "8", "execution_expires_after": "3600", "metadata_json": "{" + reference + "}"}, "")
 	require.Equal(t, startStaged+1, staged)
 	assert.Equal(t, startOfficial, official)
-	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":8,"size":"720p","metadata":`+reference+`}`, originalBody)
+	assert.JSONEq(t, `{"model":"`+flash+`","prompt":"drive","seconds":8,"size":"720p","metadata":{"execution_expires_after":3600,`+reference+`}}`, originalBody)
 	for range 3 {
 		service.RunTaskPollingOnce(t.Context(), nil)
 	}
 	assert.Equal(t, startOfficial+1, official)
-	assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"reference","duration":8,"resolution":"720p","ratio":"9:16","generate_audio":true,"content":[`+image+`,{"type":"text","text":"drive"}]}`, officialBody)
+	assert.JSONEq(t, `{"model":"`+flash+`","omni_reference_task_type":"reference","execution_expires_after":3600,"duration":8,"resolution":"720p","ratio":"9:16","generate_audio":true,"content":[`+image+`,{"type":"text","text":"drive"}]}`, officialBody)
 	for _, tc := range []struct{ mode, refs, seconds, duration string }{
 		{"edit", clip + "," + image, "", ""},
 		{"extend", clip, "4", `"duration":4,`},
@@ -1163,7 +1166,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	const stagedFrames = `{"ratio":"adaptive","generate_audio":false,"content":[` + firstFrame + `,` + lastFrame + `]}`
 	const wanReference = `{"reference_task_type":"reference","ratio":"9:16","generate_audio":false,"content":[` + image + `,` + clip + `]}`
 	const adaptiveReference = `{"reference_task_type":"reference","ratio":"adaptive","content":[` + image + `,` + clip + `]}`
-	const unframedReference = `{"omni_reference_task_type":"reference","content":[` + image + `]}`
+	const unframedReference = `{"execution_expires_after":7200,"omni_reference_task_type":"reference","content":[` + image + `]}`
 	fallbackReason = "frame_ratio_unsupported"
 	for _, tc := range []struct{ model, first, metadata, stagedMetadata, upstream string }{
 		{flash, "a", frameMetadata, stagedFrames,
@@ -1175,7 +1178,7 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		{"happywan", "", adaptiveReference, adaptiveReference,
 			`{"model":"happywan","input":{"prompt":"drive","media":[{"type":"reference_image","url":"data:image/png;base64,aQ=="},{"type":"reference_video","url":"https://cdn.example.org/clip.mp4"}]},"parameters":{"duration":10,"resolution":"720P","ratio":"adaptive","reference_task_type":"reference"}}`},
 		{flash, "", unframedReference, unframedReference,
-			`{"model":"` + flash + `","duration":10,"resolution":"720p","omni_reference_task_type":"reference","content":[` + image + `,{"type":"text","text":"drive"}]}`},
+			`{"model":"` + flash + `","duration":10,"resolution":"720p","execution_expires_after":7200,"omni_reference_task_type":"reference","content":[` + image + `,{"type":"text","text":"drive"}]}`},
 	} {
 		startStaged, startOfficial = staged, official
 		submitForm(map[string]string{"model": tc.model, "prompt": "drive", "size": "720p", "seconds": "10", "metadata_json": tc.metadata}, tc.first)
@@ -1188,6 +1191,19 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 		assert.Equal(t, startOfficial+1, official)
 		assert.JSONEq(t, tc.upstream, officialBody)
 	}
+
+	// Invalid or ambiguous expiry declarations bypass the bridge entirely.
+	startStaged, startOfficial = staged, official
+	for _, body := range []string{
+		`{"model":"` + flash + `","prompt":"drive","seconds":6,"ratio":"9:16","execution_expires_after":3599}`,
+		`{"model":"` + flash + `","prompt":"drive","seconds":6,"ratio":"9:16","execution_expires_after":3600,"metadata":{"execution_expires_after":7200}}`,
+		`{"model":"happywan","prompt":"drive","seconds":6,"ratio":"9:16","execution_expires_after":3600}`,
+	} {
+		submit("owner", body)
+	}
+	submitForm(map[string]string{"model": flash, "prompt": "drive", "seconds": "6", "ratio": "9:16", "execution_expires_after": "3.6e3"}, "")
+	assert.Equal(t, startStaged, staged)
+	assert.Equal(t, startOfficial+4, official)
 
 	beforeExpiry := official
 	expired := submit("owner", text)

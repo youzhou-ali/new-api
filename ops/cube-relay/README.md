@@ -30,9 +30,9 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 ### 视频扩展发布与回退
 
-先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r8` 镜像 ID 一致。旧版也会返回 `/ready` 204，但 r7 及更早版本不支持文生和普通参考的画幅推断，不能搭配新版插件。
+先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r9` 镜像 ID 一致。旧版也会返回 `/ready` 204，但 r8 及更早版本会拒绝带 `execution_expires_after` 的请求，r7 及更早版本还不支持文生和普通参考的画幅推断。
 
-用 Cube 对 Seedance 2.6 Flash 和 HappyWan 分别验证文生视频、参考图和首尾帧，核对实际渠道、零价账单及成片宽高。用 `ratio=adaptive` 或省略画幅，指定分辨率档位和时长。文生视频在提示词中写明“画幅 9:16”。参考图用 720×1280 图片，提示词不写比例，两个模型分别传 `omni_reference_task_type=reference` 和 `reference_task_type=reference`。首尾帧使用两张画幅相同的非标准比例图片。用模拟官方渠道检查多张参考图画幅冲突时只回退一次，保留原请求的画幅字段。
+用 Cube 对 Seedance 2.6 Flash 和 HappyWan 分别验证文生视频、参考图和首尾帧，核对实际渠道、零价账单及成片宽高。用 `ratio=adaptive` 或省略画幅，指定分辨率档位和时长。文生视频在提示词中写明“画幅 9:16”。参考图用 720×1280 图片，提示词不写比例，两个模型分别传 `omni_reference_task_type=reference` 和 `reference_task_type=reference`。首尾帧使用两张画幅相同的非标准比例图片。Seedance 请求在 multipart 顶层传 `execution_expires_after=3600`。用模拟官方渠道检查多张参考图画幅冲突时只回退一次，保留原请求的画幅字段，并核对方舟请求顶层的超时值为数字 `3600`。
 
 核对容器内 FFmpeg 可执行。用原 Token 重复下载视频和所请求的尾帧，比对摘要。检查静音结果没有音轨、缺省保留原片，尾帧与最后显示帧一致。指定 `watermark=false` 时检查原片是否有可见水印，若有则撤回对应模型的个人优先级。在目标主机用 60 MiB 和接近 200 MiB 的自制 MP4 验证下载和分流，不向官方提交测试订单。
 

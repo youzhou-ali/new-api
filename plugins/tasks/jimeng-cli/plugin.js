@@ -22,14 +22,14 @@ const PIXELS = {
   "4k": ["3840x2160", "2160x3840", "2880x2880", "3326x2494", "2494x3326", "4398x1886"],
 };
 const PIXELS20 = ["864x496", "496x864", ...PIXELS["480p"].slice(2)];
-const OPTIONS = ["ratio", "resolution", "duration", "generate_audio", "audio", "seed", "draft", "watermark", "return_last_frame", "reference_task_type", "omni_reference_task_type"];
+const OPTIONS = ["ratio", "resolution", "duration", "execution_expires_after", "generate_audio", "audio", "seed", "draft", "watermark", "return_last_frame", "reference_task_type", "omni_reference_task_type"];
 const IMAGE_LIMIT = 30 * 1024 * 1024;
 
 export const meta = {
   apiVersion: 1,
   key: "jimeng-cli",
   name: "Jimeng Canvas CLI",
-  version: "1.3.4",
+  version: "1.3.5",
   icon: "Jimeng.Color",
   author: { name: "Cube" },
   description: { en: "Personal Seedance and HappyWan video generation with Jimeng Canvas CLI", zh: "通过即梦画布 CLI 使用个人账号生成 Seedance 和 HappyWan 视频" },
@@ -70,7 +70,7 @@ function decodeRequest(ctx) {
   object(req, ["model", "prompt", "seconds", "size", "metadata", "metadata_json", "content", "input_reference", "image", "parameters", ...OPTIONS]);
   const profile = MODELS[ctx.model];
   check(req.model === ctx.model && profile && typeof req.prompt === "string" && req.prompt.trim() && req.prompt.length <= profile.prompt && !req.prompt.includes("\u0000"));
-  check(req.metadata_json === undefined || (form && req.metadata === undefined));
+  check(req.metadata_json === undefined || req.metadata === undefined);
   const raw = req.metadata ?? req.metadata_json ?? {};
   const meta = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
   object(meta, ["content", "parameters", ...OPTIONS]);
@@ -167,6 +167,20 @@ function decodeRequest(ctx) {
     counts.audio_url <= profile.audio && counts.video_url <= profile.videos);
   check(profile.audioOnly || !counts.audio_url || counts.video_url || counts.image_url);
   const metadata = {};
+  // Ark applies this timeout from creation of the official task. Keep it
+  // on the sealed replay without changing the CLI's own deadlines.
+  let expiry = param("execution_expires_after");
+  // Keep JSON metadata_json support scoped to Seedance expiry requests.
+  check(form || req.metadata_json === undefined || expiry !== undefined);
+  if (expiry !== undefined) {
+    check(ctx.model.startsWith("doubao-seedance-"));
+    if (form && req.execution_expires_after !== undefined) {
+      check(/^[1-9]\d*$/.test(expiry));
+      expiry = Number(expiry);
+    }
+    check(Number.isInteger(expiry) && expiry >= 3600 && expiry <= 259200);
+    metadata.execution_expires_after = expiry;
+  }
   // Only ordinary references map to m2v. Preserve each provider's explicit
   // selector so a paid replay cannot infer a different mode.
   const hasReferences = refs.length > 0 && refs[0].role !== "first_frame";
