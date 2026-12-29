@@ -57,7 +57,7 @@
 
 ## 分流规则
 
-7 款 Seedance 都支持[方舟任务超时参数](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh) `execution_expires_after`。可在请求顶层、`metadata` 或 `metadata_json` 中任选一处传入 3600 至 259200 秒的整数。仅 multipart 顶层用十进制整数字符串。重复声明、非法值或 HappyWan 携带此参数时，即梦不接单，交由官方渠道校验。
+7 款 Seedance 都支持[方舟任务超时参数](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh) `execution_expires_after`。可在请求顶层、`metadata` 或 multipart 专用的 `metadata_json` 中任选一处传入 3600 至 259200 秒的整数。仅 multipart 顶层用十进制整数字符串。重复声明、非法值或 HappyWan 携带此参数时，即梦不接单，交由官方渠道校验。
 
 桥接镜像从 `1.6.1-r9` 起接受此参数。中转把秒数保存在加密请求的 `metadata` 中，回退时由豆包插件原值传给方舟，从方舟创建任务时起算。即梦的排队和运行时限保持不变。
 

@@ -70,7 +70,7 @@ function decodeRequest(ctx) {
   object(req, ["model", "prompt", "seconds", "size", "metadata", "metadata_json", "content", "input_reference", "image", "parameters", ...OPTIONS]);
   const profile = MODELS[ctx.model];
   check(req.model === ctx.model && profile && typeof req.prompt === "string" && req.prompt.trim() && req.prompt.length <= profile.prompt && !req.prompt.includes("\u0000"));
-  check(req.metadata_json === undefined || req.metadata === undefined);
+  check(req.metadata_json === undefined || (form && req.metadata === undefined));
   const raw = req.metadata ?? req.metadata_json ?? {};
   const meta = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
   object(meta, ["content", "parameters", ...OPTIONS]);
@@ -170,8 +170,6 @@ function decodeRequest(ctx) {
   // Ark applies this timeout from creation of the official task. Keep it
   // on the sealed replay without changing the CLI's own deadlines.
   let expiry = param("execution_expires_after");
-  // Keep JSON metadata_json support scoped to Seedance expiry requests.
-  check(form || req.metadata_json === undefined || expiry !== undefined);
   if (expiry !== undefined) {
     check(ctx.model.startsWith("doubao-seedance-"));
     if (form && req.execution_expires_after !== undefined) {

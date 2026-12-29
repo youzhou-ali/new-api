@@ -29,9 +29,8 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 			`{"size":"720p","metadata":{"ratio":"16:9","execution_expires_after":3600}}`},
 		{"expiry on first frame", flash, `{"input_reference":"https://cdn.example.org/start.png","metadata":{"execution_expires_after":259200}}`,
 			`{"size":"720p","metadata":{"content":[` + first + `],"execution_expires_after":259200}}`},
-		{"expiry in metadata_json", flash, `{"ratio":"16:9","metadata_json":{"execution_expires_after":7200}}`,
-			`{"size":"720p","metadata":{"ratio":"16:9","execution_expires_after":7200}}`},
-		{"conflicting metadata aliases", flash, `{"ratio":"16:9","metadata":{"execution_expires_after":3600},"metadata_json":{"execution_expires_after":7200}}`, ""},
+		{"expiry in JSON metadata_json", flash, `{"ratio":"16:9","metadata_json":{"execution_expires_after":7200}}`, ""},
+		{"top-level expiry with JSON metadata_json", flash, `{"ratio":"16:9","execution_expires_after":3600,"metadata_json":{"generate_audio":false}}`, ""},
 		{"expiry below minimum", flash, `{"ratio":"16:9","execution_expires_after":3599}`, ""},
 		{"expiry above maximum", flash, `{"ratio":"16:9","execution_expires_after":259201}`, ""},
 		{"fractional expiry", flash, `{"ratio":"16:9","execution_expires_after":3600.5}`, ""},
@@ -122,15 +121,44 @@ func TestJimengCLIVideoOptions(t *testing.T) {
 			assert.JSONEq(t, tc.want, string(encoded))
 		})
 	}
-	for _, value := range []string{"3600.0", "3.6e3", "3600s", "0x1000", " 3600", "-3600", "0"} {
-		fields := map[string][]string{
-			"model": {flash}, "prompt": {"water"}, "seconds": {"5"}, "ratio": {"16:9"},
-			"execution_expires_after": {value},
-		}
-		var intent map[string]any
-		err := plugin.Engine.CallPathInto(t.Context(), &intent, "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
-			"model": flash, "body": map[string]any{"kind": "multipart", "fields": fields},
+
+	for _, tc := range []struct {
+		name   string
+		fields map[string]string
+		want   int
+	}{
+		{"form expiry", map[string]string{"execution_expires_after": "3600"}, 3600},
+		{"form metadata_json", map[string]string{"metadata_json": `{"execution_expires_after":7200}`}, 7200},
+		{"conflicting form metadata", map[string]string{"metadata": `{"generate_audio":false}`, "metadata_json": `{"execution_expires_after":7200}`}, 0},
+		{"duplicate form expiry", map[string]string{"execution_expires_after": "3600", "metadata_json": `{"execution_expires_after":7200}`}, 0},
+		{"quoted expiry in form metadata", map[string]string{"metadata": `{"execution_expires_after":"3600"}`}, 0},
+		{"decimal", map[string]string{"execution_expires_after": "3600.0"}, 0},
+		{"exponent", map[string]string{"execution_expires_after": "3.6e3"}, 0},
+		{"suffix", map[string]string{"execution_expires_after": "3600s"}, 0},
+		{"hex", map[string]string{"execution_expires_after": "0x1000"}, 0},
+		{"whitespace", map[string]string{"execution_expires_after": " 3600"}, 0},
+		{"negative", map[string]string{"execution_expires_after": "-3600"}, 0},
+		{"zero", map[string]string{"execution_expires_after": "0"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string][]string{"model": {flash}, "prompt": {"water"}, "seconds": {"5"}, "ratio": {"16:9"}}
+			for name, value := range tc.fields {
+				fields[name] = []string{value}
+			}
+			var intent struct {
+				Body struct {
+					Metadata map[string]any `json:"metadata"`
+				} `json:"requestBody"`
+			}
+			err := plugin.Engine.CallPathInto(t.Context(), &intent, "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": flash, "body": map[string]any{"kind": "multipart", "fields": fields},
+			})
+			if tc.want == 0 {
+				require.ErrorContains(t, err, "requires the official video channel")
+				return
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, tc.want, intent.Body.Metadata["execution_expires_after"])
 		})
-		require.ErrorContains(t, err, "requires the official video channel", value)
 	}
 }
