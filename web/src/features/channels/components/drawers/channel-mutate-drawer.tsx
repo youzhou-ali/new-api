@@ -2305,6 +2305,42 @@ export function ChannelMutateDrawer({
         />
       </div>
 
+      {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
+        currentTaskPluginKey === 'jimeng-cli' && (
+          <FormField
+            control={form.control}
+            name='jimeng_max_in_flight'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Jimeng concurrency limit')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={1}
+                    max={100}
+                    step={1}
+                    {...field}
+                    value={field.value ?? ''}
+                    onChange={(event) =>
+                      field.onChange(
+                        event.target.value === ''
+                          ? null
+                          : Number(event.target.value)
+                      )
+                    }
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Defaults to 10. Changes apply on the next poll. Running tasks will finish even if you lower the limit.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        )}
+
       <FormField
         control={form.control}
         name='test_model'

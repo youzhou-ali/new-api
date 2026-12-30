@@ -1004,6 +1004,14 @@ func (channel *Channel) ValidateSettings() error {
 	if _, err := common.ParseProxyURLStrict(channelParams.Proxy); err != nil {
 		return fmt.Errorf("invalid channel proxy: %w", err)
 	}
+	if limit := channelParams.JimengMaxInFlight; limit != nil {
+		if channel.Type != constant.ChannelTypeTaskPlugin || strings.TrimSpace(channelParams.TaskPluginKey) != constant.TaskPlatformJimengCLI {
+			return fmt.Errorf("jimeng_max_in_flight requires a jimeng-cli channel")
+		}
+		if *limit < 1 || *limit > 100 {
+			return fmt.Errorf("jimeng_max_in_flight must be between 1 and 100")
+		}
+	}
 	if err := channelParams.ValidateHTTPTransport(); err != nil {
 		return err
 	}
