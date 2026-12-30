@@ -54,7 +54,7 @@ func TestSeedanceExecutionExpiry(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, bridgeRequest(s, "", body, s.key).Code)
 	// A different valid expiry must not replace the request bound to this ID.
 	assert.Equal(t, http.StatusConflict, bridgeRequest(s, "", strings.Replace(body, "3600", "259200", 1), s.key).Code)
-	j, err := s.activate(testID)
+	j, err := s.activate(testID, 0, 0)
 	require.NoError(t, err)
 	j.finish("fallback", "insufficient_credits")
 	require.NoError(t, s.save(j))
@@ -147,7 +147,7 @@ echo '{"ok":true,"data":'"$data"'}'
 	require.NoError(t, json.Unmarshal([]byte(testPayload), &req))
 	_, err = s.enqueue(secondID, []byte(testPayload), req)
 	require.NoError(t, err)
-	_, err = s.activate(secondID)
+	_, err = s.activate(secondID, 0, 0)
 	require.NoError(t, err)
 	restart, err := newServer(t.Context(), s.dir, s.key)
 	require.NoError(t, err)
@@ -726,6 +726,110 @@ echo '{"ok":true,"data":'"$data"'}'
 	assert.Equal(t, "failed", j.Status)
 	assert.Equal(t, 409, bridgeRequest(restart, "/claim", "", s.key).Code)
 	assert.NoFileExists(t, s.path(testID, ".sealed"))
+}
+
+func TestGenerationConcurrency(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+case "$1 $2" in
+  "operation status") data='{"state":"running"}';;
+  "auth account") data='{"userId":17,"availableCredits":"1000"}';;
+  "node create") data='{"node":{"nodeId":"n","generation":{"model":"seedance_2.0_vip","mode":"t2v","durationSeconds":5,"ratio":"16:9","resolution":"720p","outputCount":1}}}';;
+  "node quote") data='{"consumptionSubject":{"kind":"personal","userId":"17"},"confirmable":true,"totalMaxCredits":30,"items":[{"nodeId":"n","maxCredits":30}]}';;
+  "node confirm") data='{"creditCeiling":30,"creditConfirmationToken":"private"}';;
+  "node run") echo run >> "$(dirname "$0")/runs"; data='{}';;
+  *) exit 1;;
+esac
+echo '{"ok":true,"data":'"$data"'}'
+`), 0700))
+	for i := range 9 {
+		id := fmt.Sprintf("%s%d", testID, i)
+		require.NoError(t, s.save(job{result: result{ID: id, Status: "running"}, ChannelID: 39, Submit: id, Created: time.Now().Unix()}))
+	}
+	require.Equal(t, 202, bridgeRequest(s, "", testPayload, s.key).Code)
+	poll := func(channel, limit string) int {
+		r := httptest.NewRequest("POST", "/jobs/"+testID+"/poll", nil)
+		r.Header.Set("Authorization", "Bearer "+s.key)
+		r.Header.Set("X-Jimeng-Channel-ID", channel)
+		r.Header.Set("X-Jimeng-Max-In-Flight", limit)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, value := range []string{"", "0", "-1", "101", "many"} {
+		require.Equal(t, 400, poll("39", value), value)
+	}
+	require.Equal(t, 400, poll("", "10"))
+	require.Equal(t, 200, poll("39", "9"))
+	require.Equal(t, 409, poll("40", "10"))
+	require.NoError(t, s.step())
+	tenth, err := s.read(testID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", tenth.Status)
+	require.Equal(t, 200, poll("39", "10"))
+	require.NoError(t, s.step())
+	tenth, err = s.read(testID)
+	require.NoError(t, err)
+	require.Equal(t, "running", tenth.Status)
+	require.NotEmpty(t, tenth.Submit)
+
+	waiting := testID + "next"
+	_, err = s.enqueue(waiting, []byte(testPayload), request{})
+	require.NoError(t, err)
+	_, err = s.activate(waiting, 39, 10)
+	require.NoError(t, err)
+	require.NoError(t, s.step())
+	j, err := s.read(waiting)
+	require.NoError(t, err)
+	require.Equal(t, "queued", j.Status)
+
+	// Drain in place without cancelling or replaying existing submissions.
+	require.Equal(t, 200, poll("39", "2"))
+	for i := range 8 {
+		finished, err := s.read(fmt.Sprintf("%s%d", testID, i))
+		require.NoError(t, err)
+		finished.finish("succeeded", "")
+		require.NoError(t, s.save(finished))
+	}
+	require.NoError(t, s.step())
+	restart, err := newServer(t.Context(), s.dir, s.key)
+	require.NoError(t, err)
+	restart.binary, restart.owner, restart.project = s.binary, s.owner, s.project
+	s = restart
+	require.NoError(t, s.step())
+	require.Equal(t, 200, poll("39", "2"))
+	require.NoError(t, s.step())
+	j, err = s.read(waiting)
+	require.NoError(t, err)
+	assert.Equal(t, "queued", j.Status)
+	j, err = s.read(testID)
+	require.NoError(t, err)
+	assert.Equal(t, "running", j.Status)
+	assert.Equal(t, tenth.Submit, j.Submit)
+	runs, err := os.ReadFile(s.dir + "/runs")
+	require.NoError(t, err)
+	assert.Equal(t, "run\n", string(runs))
+
+	other := testID + "other"
+	_, err = s.enqueue(other, []byte(testPayload), request{})
+	require.NoError(t, err)
+	_, err = s.activate(other, 40, 1)
+	require.NoError(t, err)
+	require.NoError(t, s.step())
+	j, err = s.read(other)
+	require.NoError(t, err)
+	assert.Equal(t, "running", j.Status)
+
+	last, err := s.read(testID + "8")
+	require.NoError(t, err)
+	last.finish("succeeded", "")
+	require.NoError(t, s.save(last))
+	require.NoError(t, s.step())
+	j, err = s.read(waiting)
+	require.NoError(t, err)
+	assert.Equal(t, "running", j.Status)
 }
 
 func TestInconclusiveJobsReleaseSlotsAfterRestart(t *testing.T) {

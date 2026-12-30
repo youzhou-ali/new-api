@@ -684,6 +684,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	t.Setenv("JIMENG_CLI_URL", privateURL)
 	t.Setenv("JIMENG_CLI_SHARED", "false")
 	t.Setenv("JIMENG_CLI_TOKEN_ID", "41")
+	var jimengChannel model.Channel
+	expectedLimit := "10"
 	for _, channel := range []struct{ plugin, base, models, group string }{
 		{service.JimengCLI, privateURL, strings.Join(personal, ","), "personal"},
 		{"doubao", officialURL, strings.Join(seeds, ","), "default"},
@@ -693,6 +695,9 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 			Models: channel.models, Status: common.ChannelStatusEnabled, Key: channel.plugin + "-secret"}
 		c.SetSetting(dto.ChannelSettings{TaskPluginKey: channel.plugin})
 		require.NoError(t, c.Insert())
+		if channel.plugin == service.JimengCLI {
+			jimengChannel = c
+		}
 	}
 	model.InitChannelCache()
 	original := billing_setting.GetPluginBillingExprCopy()
@@ -740,6 +745,8 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 			case req.Method == "GET" && len(parts) == 3:
 				body = fmt.Sprintf(`{"id":%q,"status":"staged"}`, parts[2])
 			case strings.HasSuffix(path, "/poll"):
+				assert.Equal(t, fmt.Sprint(jimengChannel.Id), req.Header.Get("X-Jimeng-Channel-ID"))
+				assert.Equal(t, expectedLimit, req.Header.Get("X-Jimeng-Max-In-Flight"))
 				polls++
 				state := "succeeded"
 				if fallback {
@@ -893,6 +900,11 @@ func TestPersonalSeedanceVideoRelay(t *testing.T) {
 	stagedParent, found, err := model.GetByTaskId(user.Id, parent)
 	require.NoError(t, err)
 	require.True(t, found)
+	// A channel edit between submission and polling must apply immediately.
+	jimengChannel.SetSetting(dto.ChannelSettings{TaskPluginKey: service.JimengCLI, JimengMaxInFlight: new(7)})
+	require.NoError(t, jimengChannel.Update())
+	model.InitChannelCache()
+	expectedLimit = "7"
 	service.RunTaskPollingOnce(t.Context(), nil)
 	require.Equal(t, 1, official)
 	// Simulate a crash after child creation and an offline bridge. A final

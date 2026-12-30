@@ -18,19 +18,21 @@ Cube 线上使用站点配置 `general_setting.quota_display_type=CNY`、`USDExc
 
 1. 保留原有 `doubao`（Seedance）、`alibaba`（HappyWan）渠道和模型价格。在受保护的 `.env` 中配置 `JIMENG_BRIDGE_KEY`（独立随机密钥，至少 32 字符）。专用模式只填 `JIMENG_CLI_TOKEN_ID`（数据库数字 ID）。共享模式设置 `JIMENG_CLI_SHARED=true` 并留空 ID，所有获准使用该渠道分组和模型的 Token 共用账号积分与画布，账号可见素材和成片。两项同时启用、开关值非法或两项均未启用时均不选即梦。按需填单次和每日积分上限，日界为北京时间零点。未设置或 0 不限额，超过上限直接停止。配置密钥轮换前先结清任务，未结请求使用该密钥加密。
 2. 将 [jimeng](jimeng/) 目录放到 Compose 文件旁。用 `docker compose --profile jimeng build jimeng-cli` 在 Linux amd64 构建。容器的 `/data` 由持久卷保存。首次授权在本人终端执行 `docker compose --profile jimeng run --rm --no-deps --entrypoint dreamina-canvas jimeng-cli auth login --no-browser`，按官方登录提示完成浏览器授权，再在同一卷执行 `auth wait`、`auth status` 和 `auth account`。设备码只在本人终端短时使用。不要复制其他机器的 OAuth 文件，不要把登录输出放入工单、仓库或日志。
-3. 在 `.env` 设置 `JIMENG_OWNER` 为个人 userId、`JIMENG_PROJECT` 为专用画布 ID。执行 `docker compose --profile jimeng up -d --no-deps jimeng-cli`。用同一卷重启验证登录态，确认 `/ready` 为 204 后再更新 relay。单卷仅允许一个工作进程，默认两条在途，下载缓存保留 24 小时，不删除账号作品。
+3. 在 `.env` 设置 `JIMENG_OWNER` 为个人 userId、`JIMENG_PROJECT` 为专用画布 ID。执行 `docker compose --profile jimeng up -d --no-deps jimeng-cli`。用同一卷重启验证登录态，确认 `/ready` 为 204 后再更新 relay。单卷仅允许一个工作进程，下载缓存保留 24 小时，不删除账号作品。
 4. 新建类型 61 的 `jimeng-cli` 渠道，地址 `http://jimeng-cli:8197`，渠道 Key 与 `JIMENG_BRIDGE_KEY` 一致，不设代理或模型映射。每个启用的模型按 `jimeng-cli::<模型 ID>`（如 `jimeng-cli::happywan`）单独设置插件专属表达式 `tier("jimeng_free", 0)`。共享模式将渠道加入已提供相应模型的官方分组，仅提高即梦渠道的优先级，保留原有官方渠道、分组、Token 和模型权限。专用模式使用独立分组，核对本人可选分组、分组倍率和分组数量上限，只在本人 Token 的 auto 列表中将该组排在原官方组之前。Token 若限制来源 IP，后台无法复验来源时拒绝自动重提。
 5. 对每个启用的模型，用限额 Token 验证 `POST /v1/videos`、轮询、两次下载和用量明细。核对实际命中的插件、即梦作品扣分、零额记录及无官方重提，再验证同用户其他 Token 无法读取。停用时先撤回即梦选路，保留服务、渠道和密钥直到在途任务及缓存到期。生产变更按下方升级流程单独执行。
 
 即梦视频及其官方重提任务在 `/v1/responses` 和产物列表中返回需要原 Token 的下载链接。客户端用原来的 Bearer 请求头下载，不要给链接附加凭据。匿名签名和后台管理员预览均不能代替原 Token。共享模式下直接走官方的请求仍可使用原签名链接。同一个 Token 内无法区分不同的 Cube 成员。
 
-两个并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。重启后重新观察 15 分钟，24 小时上限仍按原始开始时间计算。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
+在渠道编辑页的「路由与映射 → 路由策略」设置「即梦并发上限」（整数 1–100，默认 10）。保存后下一轮任务轮询生效，调低后已开始的任务继续运行，等空出名额再启动排队任务。重启桥接后，已绑定渠道的队列等待中转重新下发上限。旧中转未传渠道信息的任务沿用原来的 2 个名额。
+
+全部并发名额都因状态无法确认或下载失败而阻塞时，`/ready` 返回 503，新请求可走官方。连续 15 分钟无法确认，或运行达到 24 小时，桥接服务结束本地等待并释放名额。重启后重新观察 15 分钟，24 小时上限仍按原始开始时间计算。遇到 `submission_unconfirmed` 或 `download_failed`，用任务记录中的 `Submit` 或 `Resource` 去即梦核对并找回作品。保留积分预留记录，未核实前不要重新提交。正常退出桥接进程会停止监听，登录态留在挂载卷中。
 
 安全检查参考 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/)、[认证](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[会话](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[SSRF 防护](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)和 [REST API](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)。回归覆盖跨 Token 访问、过期授权、重放、请求篡改、私网地址和下载中断。Linux 登录持久化及真实官方扣费仍需在授权环境验收。
 
 ### 视频扩展发布与回退
 
-先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r9` 镜像 ID 一致。旧版也会返回 `/ready` 204，但 r8 及更早版本会拒绝带 `execution_expires_after` 的请求，r7 及更早版本还不支持文生和普通参考的画幅推断。
+先从与中转相同的已验收提交重新构建并启动 `jimeng-cli`，再升级中转。`update.sh` 只更新中转。核对运行容器的 `.Image` 与本次构建的 `cube-relay-jimeng:1.6.1-r10` 镜像 ID 一致。旧版也会返回 `/ready` 204，但 r9 及更早版本不会应用渠道并发上限，r8 及更早版本会拒绝带 `execution_expires_after` 的请求，r7 及更早版本还不支持文生和普通参考的画幅推断。
 
 用 Cube 对 Seedance 2.6 Flash 和 HappyWan 分别验证文生视频、参考图和首尾帧，核对实际渠道、零价账单及成片宽高。用 `ratio=adaptive` 或省略画幅，指定分辨率档位和时长。文生视频在提示词中写明“画幅 9:16”。参考图用 720×1280 图片，提示词不写比例，两个模型分别传 `omni_reference_task_type=reference` 和 `reference_task_type=reference`。首尾帧使用两张画幅相同的非标准比例图片。Seedance 请求在 multipart 顶层传 `execution_expires_after=3600`。用模拟官方渠道检查多张参考图画幅冲突时只回退一次，保留原请求的画幅字段，并核对方舟请求顶层的超时值为数字 `3600`。
 

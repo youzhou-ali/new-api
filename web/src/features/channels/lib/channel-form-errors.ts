@@ -26,6 +26,7 @@ type ChannelFormErrorMap = Partial<
 
 const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'priority',
+  'jimeng_max_in_flight',
   'weight',
   'test_model',
   'auto_ban',

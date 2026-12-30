@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -493,6 +494,25 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 		ChannelBaseUrl:  cacheGetChannel.GetBaseURL(),
 		ChannelSetting:  cacheGetChannel.GetSetting(),
 		HeadersOverride: cacheGetChannel.GetHeaderOverride(),
+	}
+	if platform == JimengCLI {
+		// Only authenticated background polls activate jobs. Use the current
+		// channel settings even for jobs already waiting in the bridge.
+		limit := 10
+		if configured := info.ChannelSetting.JimengMaxInFlight; configured != nil {
+			limit = *configured
+		}
+		for k := range info.HeadersOverride {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "x-jimeng-channel-id", "x-jimeng-max-in-flight":
+				delete(info.HeadersOverride, k)
+			}
+		}
+		if info.HeadersOverride == nil {
+			info.HeadersOverride = make(map[string]any)
+		}
+		info.HeadersOverride["X-Jimeng-Channel-ID"] = strconv.Itoa(cacheGetChannel.Id)
+		info.HeadersOverride["X-Jimeng-Max-In-Flight"] = strconv.Itoa(limit)
 	}
 	info.ApiKey = cacheGetChannel.Key
 	adaptor.Init(info)

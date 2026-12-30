@@ -1496,7 +1496,45 @@ test('opening and reselecting an existing plugin preserves its saved configurati
   expect(screen.getByText('video-b-1')).toBeVisible()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
   expect(screen.getByLabelText('Priority')).toHaveValue(7)
+  expect(
+    screen.queryByLabelText('Jimeng concurrency limit')
+  ).not.toBeInTheDocument()
 })
+
+test.each([undefined, 3])(
+  'editing Jimeng concurrency with saved limit %s',
+  async (saved) => {
+    pluginOptions = [{ ...plugins[0], key: 'jimeng-cli', name: 'Jimeng' }]
+    editingChannel = {
+      ...editingChannel,
+      type: 61,
+      setting: JSON.stringify({
+        task_plugin_key: 'jimeng-cli',
+        jimeng_max_in_flight: saved,
+      }),
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
+    await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+    const limit = screen.getByLabelText('Jimeng concurrency limit')
+    expect(limit).toHaveValue(saved ?? 10)
+    await user.clear(limit)
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    expect(
+      await screen.findByText('Enter a whole number from 1 to 100')
+    ).toBeVisible()
+    expect(put).not.toHaveBeenCalled()
+    await user.type(limit, '8')
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0]?.[1] as { setting: string }
+    expect(JSON.parse(payload.setting).jimeng_max_in_flight).toBe(8)
+  }
+)
 
 test('an unavailable plugin keeps its identifier and binding when other fields are updated', async () => {
   editingChannel = {

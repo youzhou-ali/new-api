@@ -34,6 +34,7 @@ type server struct {
 	dir, binary, project, owner, key string
 	seal                             cipher.AEAD
 	mu                               sync.Mutex
+	limits                           map[int]int // channel ID -> concurrency from the last authenticated poll
 	wake                             chan struct{}
 	single, daily                    int64
 	firstScan                        bool
@@ -57,6 +58,7 @@ type job struct {
 	Spent                               *int64
 	ServiceCode                         int
 	Claimed                             bool
+	ChannelID                           int  `json:",omitempty"`
 	CLIOnly                             bool `json:",omitempty"`
 	Mute                                bool `json:",omitempty"`
 }
@@ -188,20 +190,38 @@ func (s *server) enqueue(id string, b []byte, r request) (job, error) {
 
 // Only records already persisted by New API can be polled. A lost submission
 // response or a failed database insert must not spend the account's credits.
-func (s *server) activate(id string) (job, error) {
+func (s *server) activate(id string, channelID, limit int) (job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, err := s.read(id)
-	if err == nil && j.Status == "staged" {
+	if err != nil {
+		return job{}, err
+	}
+	if channelID == 0 {
+		// A relay rollback must still drain queues created by a newer relay.
+		channelID, limit = j.ChannelID, s.limits[0]
+	} else if j.ChannelID != 0 && j.ChannelID != channelID {
+		return job{}, errConflict
+	}
+	activated := j.Status == "staged"
+	if activated {
+		j.ChannelID = channelID
 		j.Status = "queued"
-		if err = s.save(j); err == nil {
-			select {
-			case s.wake <- struct{}{}:
-			default:
-			}
+		if err := s.save(j); err != nil {
+			return job{}, err
 		}
 	}
-	return j, err
+	changed := channelID != 0 && s.limits[channelID] != limit
+	if changed {
+		s.limits[channelID] = limit
+	}
+	if activated || changed {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	return j, nil
 }
 
 var errConflict = errors.New("duplicate task with different content")
@@ -263,7 +283,22 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(p) == 2 && p[1] == "poll" && r.Method == "POST" {
-		j, err := s.activate(id)
+		var channelID, limit int
+		channel, maxInFlight := r.Header.Get("X-Jimeng-Channel-ID"), r.Header.Get("X-Jimeng-Max-In-Flight")
+		if channel != "" || maxInFlight != "" {
+			var errID, errLimit error
+			channelID, errID = strconv.Atoi(channel)
+			limit, errLimit = strconv.Atoi(maxInFlight)
+			if errID != nil || channelID <= 0 || errLimit != nil || limit < 1 || limit > 100 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		j, err := s.activate(id, channelID, limit)
+		if errors.Is(err, errConflict) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		if err != nil {
 			w.WriteHeader(503)
 			return
@@ -340,7 +375,10 @@ func newServer(ctx context.Context, dir, key string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &server{ctx: ctx, dir: dir, key: key, seal: aead, wake: make(chan struct{}, 1), firstScan: true}, nil
+	// Older relays do not send a channel ID. Keep their original two slots.
+	// Other queues wait for a fresh limit after restart, even if it is below
+	// the default. Running jobs are always polled.
+	return &server{ctx: ctx, dir: dir, key: key, seal: aead, wake: make(chan struct{}, 1), firstScan: true, limits: map[int]int{0: 2}}, nil
 }
 
 func (s *server) jobs() ([]job, error) {
@@ -401,16 +439,15 @@ func (s *server) start(j *job, remaining int64) {
 	s.run(j)
 }
 
-// Only the worker mutates existing jobs. Serialize canvas writes, keep up to
-// two remote generations in flight, and recover via the original submit ID.
+// Only the worker mutates existing jobs. Serialize canvas writes and
+// recover remote generations via their original submit IDs.
 func (s *server) step() error {
 	jobs, err := s.jobs()
 	if err != nil {
 		return err
 	}
-	running, stalled := 0, 0
+	running, stalled := make(map[int]int), make(map[int]int)
 	remaining := s.daily
-	var next *job
 	for _, j := range jobs {
 		if s.ctx.Err() != nil {
 			return s.ctx.Err()
@@ -454,9 +491,9 @@ func (s *server) step() error {
 				}
 			}
 			if j.Status == "running" {
-				running++
+				running[j.ChannelID]++
 				if j.UnconfirmedSince > 0 {
-					stalled++
+					stalled[j.ChannelID]++
 				}
 			}
 		}
@@ -467,13 +504,31 @@ func (s *server) step() error {
 				remaining -= j.Reserved
 			}
 		}
-		if j.Status == "queued" && (next == nil || next.Created > j.Created) {
-			next = &j
-		}
 	}
 	s.firstScan = false
-	s.blocked.Store(stalled >= 2)
-	if next != nil && running < 2 {
+	// Apply the latest limit after the potentially slow CLI calls. A full
+	// channel must not hold up another channel sharing the same bridge.
+	s.mu.Lock()
+	blocked := len(running) > 0
+	for id := range running {
+		if limit := s.limits[id]; limit == 0 || stalled[id] < limit {
+			blocked = false
+			break
+		}
+	}
+	var next *job
+	for i := range jobs {
+		j := &jobs[i]
+		if j.Status != "queued" || running[j.ChannelID] >= s.limits[j.ChannelID] {
+			continue
+		}
+		if next == nil || j.Created < next.Created {
+			next = j
+		}
+	}
+	s.mu.Unlock()
+	s.blocked.Store(blocked && next == nil)
+	if next != nil {
 		s.start(next, remaining)
 		if s.ctx.Err() != nil {
 			// Either this is still queued, or run persisted the submit ID.

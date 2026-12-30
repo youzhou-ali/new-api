@@ -12,6 +12,7 @@ import (
 )
 
 type ChannelSettings struct {
+	JimengMaxInFlight         *int   `json:"jimeng_max_in_flight,omitempty"`
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool   `json:"force_format,omitempty"`
 	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`

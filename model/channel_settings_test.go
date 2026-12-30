@@ -18,6 +18,20 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestChannelValidateJimengConcurrency(t *testing.T) {
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin}
+	for _, limit := range []*int{nil, new(1), new(10), new(100)} {
+		channel.SetSetting(dto.ChannelSettings{TaskPluginKey: constant.TaskPlatformJimengCLI, JimengMaxInFlight: limit})
+		require.NoError(t, channel.ValidateSettings())
+	}
+	for _, limit := range []int{-1, 0, 101} {
+		channel.SetSetting(dto.ChannelSettings{TaskPluginKey: constant.TaskPlatformJimengCLI, JimengMaxInFlight: &limit})
+		assert.ErrorContains(t, channel.ValidateSettings(), "jimeng_max_in_flight")
+	}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "doubao", JimengMaxInFlight: new(10)})
+	assert.ErrorContains(t, channel.ValidateSettings(), "jimeng-cli")
+}
+
 func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	tests := []struct {
 		name    string

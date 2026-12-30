@@ -208,12 +208,15 @@ function addRequiredIssue(
   })
 }
 
+const DEFAULT_JIMENG_MAX_IN_FLIGHT = 10
+
 export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
     base_url: z.string().optional(),
     task_plugin_key: z.string().optional(),
+    jimeng_max_in_flight: z.number().nullish(),
     task_extend_plugin_keys: z.array(z.string()).optional(),
     key: z.string(),
     openai_organization: z.string().optional(),
@@ -335,6 +338,20 @@ export const channelFormSchema = z
     ) {
       addRequiredIssue(ctx, 'task_plugin_key', 'Task plugin is required')
     }
+    if (
+      data.type === CHANNEL_TYPE_TASK_PLUGIN &&
+      data.task_plugin_key?.trim() === 'jimeng-cli' &&
+      (data.jimeng_max_in_flight == null ||
+        !Number.isInteger(data.jimeng_max_in_flight) ||
+        data.jimeng_max_in_flight < 1 ||
+        data.jimeng_max_in_flight > 100)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'jimeng_max_in_flight',
+        'Enter a whole number from 1 to 100'
+      )
+    }
 
     if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
       const advancedCustomConfig = parseAdvancedCustomConfig(
@@ -447,6 +464,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   type: 1,
   base_url: '',
   task_plugin_key: '',
+  jimeng_max_in_flight: DEFAULT_JIMENG_MAX_IN_FLIGHT,
   task_extend_plugin_keys: [],
   key: '',
   openai_organization: '',
@@ -517,6 +535,7 @@ export function transformChannelToFormDefaults(
   // Parse channel extra settings from setting field
   let extraSettings = {
     task_plugin_key: '',
+    jimeng_max_in_flight: DEFAULT_JIMENG_MAX_IN_FLIGHT,
     task_extend_plugin_keys: [] as string[],
     force_format: false,
     thinking_to_content: false,
@@ -539,6 +558,8 @@ export function transformChannelToFormDefaults(
       )
       extraSettings = {
         task_plugin_key: parsed.task_plugin_key || '',
+        jimeng_max_in_flight:
+          parsed.jimeng_max_in_flight ?? DEFAULT_JIMENG_MAX_IN_FLIGHT,
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
@@ -674,6 +695,11 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
         ? formData.task_plugin_key?.trim() || ''
+        : undefined,
+    jimeng_max_in_flight:
+      formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
+      formData.task_plugin_key?.trim() === 'jimeng-cli'
+        ? formData.jimeng_max_in_flight
         : undefined,
     task_extend_plugin_keys:
       formData.type === CHANNEL_TYPE_NEW_API &&
