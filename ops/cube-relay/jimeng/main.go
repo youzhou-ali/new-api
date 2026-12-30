@@ -510,8 +510,10 @@ func (s *server) step() error {
 	// channel must not hold up another channel sharing the same bridge.
 	s.mu.Lock()
 	blocked := len(running) > 0
-	for id := range running {
-		if limit := s.limits[id]; limit == 0 || stalled[id] < limit {
+	for id, count := range running {
+		// After a cut the old jobs drain above the new limit. A healthy
+		// generation still making progress must not trigger paid routing.
+		if limit := s.limits[id]; limit == 0 || stalled[id] < max(limit, count) {
 			blocked = false
 			break
 		}

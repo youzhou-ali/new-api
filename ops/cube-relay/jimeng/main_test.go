@@ -832,6 +832,34 @@ echo '{"ok":true,"data":'"$data"'}'
 	assert.Equal(t, "running", j.Status)
 }
 
+func TestReadinessWhileDrainingAfterConcurrencyCut(t *testing.T) {
+	s := bridgeForTest(t)
+	s.binary = s.dir + "/test-cli"
+	require.NoError(t, os.WriteFile(s.binary, []byte(`#!/bin/sh
+shift 3
+[ "$1 $2 $3" = "operation status healthy" ] || exit 1
+echo '{"ok":true,"data":{"state":"running"}}'
+`), 0700))
+	for _, submit := range []string{"missing", "healthy"} {
+		require.NoError(t, s.save(job{
+			result:    result{ID: testID + submit, Status: "running"},
+			ChannelID: 39, Submit: submit, Created: time.Now().Unix(),
+		}))
+	}
+	for _, limit := range []int{2, 1} {
+		_, err := s.activate(testID+"missing", 39, limit)
+		require.NoError(t, err)
+		require.NoError(t, s.step())
+		assert.False(t, s.blocked.Load(), "a healthy job is still running at limit %d", limit)
+	}
+	j, err := s.read(testID + "healthy")
+	require.NoError(t, err)
+	j.finish("succeeded", "")
+	require.NoError(t, s.save(j))
+	require.NoError(t, s.step())
+	assert.True(t, s.blocked.Load(), "the only remaining slot is stalled")
+}
+
 func TestInconclusiveJobsReleaseSlotsAfterRestart(t *testing.T) {
 	s := bridgeForTest(t)
 	s.binary = s.dir + "/test-cli"
